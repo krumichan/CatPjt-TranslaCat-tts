@@ -1,0 +1,128 @@
+"""合成の共通境界と Runpod の非同期アダプター。"""
+
+import base64
+import binascii
+import json
+import re
+from typing import Protocol
+from urllib.error import URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .contract import MAX_AUDIO_BYTES, ClaimedJob, ProviderError, ProviderMetrics, WorkWindow, now_ms
+
+
+class Provider(Protocol):
+    """合成処理の結果として PCM WAV バイト列を返す。"""
+
+    def synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
+        """一つの区間を生成し、利用できる試行メトリクスをその場で記録する。"""
+
+    def close(self) -> None:
+        """サービス停止時に所有するプロセスを解放する。"""
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """認証ヘッダーを別ホストへ転送させない。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class RunpodProvider:
+    """Runpod の /run、/status、/cancel で一件ずつ合成する。"""
+
+    def __init__(self, base: str, token: str, poll_seconds: float = 0.25):
+        """本番 API ホストまたは検証用の loopback エンドポイントを選定する。"""
+        parsed = urlsplit(base)
+        remote = re.fullmatch(r"https://api\.runpod\.ai/v2/[A-Za-z0-9_-]+", base)
+        local = (parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port is not None
+                 and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment)
+        if not (remote or local) or not token:
+            raise ValueError("invalid_runpod_config")
+        self._base = base.rstrip("/")
+        self._headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        self._http = build_opener(ProxyHandler({}), NoRedirect())
+        self._poll_seconds = poll_seconds
+
+    # レスポンス全体を制限し、供給元の本文や URL をクライアントに返さない。
+    def _request(self, path: str, method: str, timeout: float, payload: dict | None = None) -> dict:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        request = Request(self._base + path, method=method, data=data, headers=self._headers)
+        max_response = ((MAX_AUDIO_BYTES + 2) // 3) * 4 + 65_536
+        try:
+            with self._http.open(request, timeout=timeout) as response:
+                body = response.read(max_response + 1)
+            if len(body) <= max_response:
+                result = json.loads(body)
+                if isinstance(result, dict):
+                    return result
+        except (OSError, URLError, ValueError, RecursionError):
+            raise ProviderError("runpod_unavailable") from None
+        raise ProviderError("invalid_runpod_response")
+
+    def synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
+        """非同期実行を一度だけ依頼し、終端または停止まで状態を追跡する。"""
+        # local job ID と短い供給元 TTL で、応答紛失時の無制限な実行を防ぐ。
+        budget_ms = int(window.remaining() * 1000)
+        payload = {
+            "input": {
+                "job_id": job.job_id, "text": job.text, "language": job.language,
+                "voice": job.voice, "deadline_ms": now_ms() + budget_ms,
+            },
+            "policy": {"executionTimeout": max(5000, budget_ms), "ttl": max(10_000, budget_ms)},
+        }
+        response = self._request("/run", "POST", min(2.0, window.remaining()), payload)
+        remote_id = response.get("id")
+        if not isinstance(remote_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote_id):
+            raise ProviderError("invalid_runpod_id")
+        route_id = quote(remote_id, safe="")
+
+        # 既知の終端に達する前に通信または時限で停止した場合は既知 ID を取り消す。
+        terminal = False
+        try:
+            while response.get("status") in ("IN_QUEUE", "IN_PROGRESS"):
+                self._record(response, metrics)
+                window.cancelled.wait(min(self._poll_seconds, window.remaining()))
+                response = self._request(f"/status/{route_id}", "GET", min(2.0, window.remaining()))
+            terminal = response.get("status") in ("COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED")
+            self._record(response, metrics)
+            window.remaining()
+            if response.get("status") != "COMPLETED":
+                raise ProviderError("runpod_job_failed")
+
+            # Runpod 標準の状態情報と独立した TTS handler の PCM WAV 契約を検証する。
+            output = response.get("output")
+            encoded = output.get("wav_base64") if isinstance(output, dict) else None
+            if isinstance(encoded, str):
+                try:
+                    audio = base64.b64decode(encoded, validate=True)
+                    if 0 < len(audio) <= MAX_AUDIO_BYTES:
+                        return audio
+                except (ValueError, binascii.Error):
+                    pass
+            raise ProviderError("invalid_runpod_audio")
+        finally:
+            if not terminal:
+                try:
+                    self._record(self._request(f"/cancel/{route_id}", "POST", 1.0, {}), metrics)
+                except ProviderError:
+                    pass
+
+    # Worker の追加報告と Runpod の待ち時間を区別し、不明値を埋めない。
+    @staticmethod
+    def _record(response: dict, metrics: ProviderMetrics) -> None:
+        output = response.get("output")
+        output = output if isinstance(output, dict) else {}
+        values = {
+            "provider_queue_ms": response.get("delayTime"),
+            "provider_execution_ms": response.get("executionTime"),
+            "cold_start_ms": output.get("cold_start_ms"),
+            "provider_cost_usd_micros": output.get("provider_cost_usd_micros"),
+        }
+        for field, value in values.items():
+            if type(value) is int and 0 <= value <= 2**53 - 1:
+                setattr(metrics, field, value)
+
+    def close(self) -> None:
+        """永続的なローカル資源は使用しない。"""

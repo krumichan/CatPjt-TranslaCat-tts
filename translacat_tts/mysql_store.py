@@ -1,0 +1,375 @@
+"""MySQL と TiDB の共通 SQL で単一所有者のキューと保管期限を管理する。"""
+
+import hashlib
+import hmac
+import json
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict
+
+import pymysql
+
+from .contract import FORMATS, MAX_AUDIO_BYTES, ClaimedJob, JobRequest, ProviderMetrics, RequestError
+from .migrate import SCHEMA_VERSION
+from .mysql_config import MysqlConfig, Retention
+from .store import StoreUnavailable, job_status_view
+
+
+LEASE_MS = 30_000
+HEARTBEAT_SECONDS = 4
+AUDIO_PART_BYTES = 256 * 1024
+DB_CLOCK = "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED) AS ms"
+
+
+class MysqlStore:
+    """専用スキーマのリースで一つのワーカーをフェンスし、各 API 更新を直列化する。"""
+
+    def __init__(self, config: MysqlConfig, profile: str, max_pending: int, retention: Retention, key: bytes):
+        """マイグレーション済み DB を開き、中断中のジョブを新所有者として回復する。"""
+        self.profile = profile
+        self.max_pending = max_pending
+        self.retention = retention
+        self._key = key
+        self._id = uuid.uuid4().hex
+        self._lock = threading.Lock()
+        self._lost = threading.Event()
+        self._stop = threading.Event()
+        self._heartbeat = None
+        try:
+            self._db = config.connect()
+            try:
+                self._configure_session()
+                self._recover()
+            except BaseException:
+                self._db.close()
+                raise
+        except pymysql.MySQLError:
+            raise StoreUnavailable("tts_store_unavailable") from None
+
+    # TiDB のロック読み取りでは悲観モードを明示し、時刻を UTC として扱う。
+    def _configure_session(self) -> None:
+        with self._db.cursor() as cursor:
+            cursor.execute("SELECT VERSION() AS version")
+            if "tidb" in cursor.fetchone()["version"].lower():
+                cursor.execute("SET SESSION tidb_txn_mode = 'pessimistic'")
+            cursor.execute("SET SESSION time_zone = '+00:00'")
+            cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+
+    # ガードを最初にロックし、DB 時刻と所有者を確認してからキュー・音声を更新する。
+    @contextmanager
+    def _transaction(self, *, takeover: bool = False):
+        with self._lock:
+            if self._lost.is_set():
+                raise StoreUnavailable("tts_store_unavailable")
+            try:
+                self._db.begin()
+                with self._db.cursor() as cursor:
+                    cursor.execute("SELECT * FROM tts_queue_guard WHERE id = 1 FOR UPDATE")
+                    guard = cursor.fetchone()
+                    if not guard or guard["schema_version"] != SCHEMA_VERSION:
+                        raise ValueError("unsupported_tts_mysql_schema")
+                    cursor.execute(DB_CLOCK)
+                    timestamp = cursor.fetchone()["ms"]
+                    if not takeover:
+                        if guard["owner_id"] != self._id or guard["lease_ms"] <= timestamp:
+                            raise StoreUnavailable("tts_lease_lost")
+                        if guard["lease_ms"] - timestamp <= LEASE_MS // 2:
+                            cursor.execute("UPDATE tts_queue_guard SET lease_ms = %s WHERE id = 1",
+                                           (timestamp + LEASE_MS,))
+                    yield cursor, guard, timestamp
+                self._db.commit()
+            except (pymysql.MySQLError, StoreUnavailable):
+                # 曖昧なコミットを再実行せず、次の所有者と冪等キーに復旧を任せる。
+                self._lost.set()
+                try:
+                    self._db.rollback()
+                except pymysql.MySQLError:
+                    pass
+                raise StoreUnavailable("tts_store_unavailable") from None
+            except BaseException:
+                self._db.rollback()
+                raise
+
+    # 前所有者が有効なら拒否し、失効後は試行を再送せずに終端にする。
+    def _recover(self) -> None:
+        with self._transaction(takeover=True) as (cursor, guard, timestamp):
+            key_id = hashlib.sha256(self._key).digest()
+            if guard["key_id"] is not None and not hmac.compare_digest(guard["key_id"], key_id):
+                raise ValueError("tts_fingerprint_key_mismatch")
+            if guard["owner_id"] and guard["lease_ms"] > timestamp:
+                raise ValueError("tts_store_already_owned")
+            cursor.execute("UPDATE tts_queue_guard SET owner_id=%s, lease_ms=%s, key_id=%s WHERE id=1",
+                           (self._id, timestamp + LEASE_MS, key_id))
+
+            purge_ms = self._job_expiry(timestamp)
+            cursor.execute(
+                """UPDATE tts_jobs SET state=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'failed' END,
+                   error=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'worker_interrupted' END,
+                   synthesis_text=NULL, finished_ms=%s, purge_ms=%s WHERE state='running'""",
+                (timestamp, purge_ms),
+            )
+            self._expire_inputs(cursor, timestamp)
+            cursor.execute(
+                """UPDATE tts_jobs SET state='failed', error='profile_changed',
+                   synthesis_text=NULL, finished_ms=%s, purge_ms=%s WHERE state='queued' AND profile<>%s""",
+                (timestamp, purge_ms, self.profile),
+            )
+
+    def start_heartbeat(self, stop_worker) -> None:
+        """長い供給元要求の最中でもリースを更新し、喪失時はワーカーに停止を通知する。"""
+        def maintain():
+            """一定周期でガードと TTL を確認し、DB エラーで実行を止める。"""
+            next_sweep = 0.0
+            while not self._stop.is_set():
+                try:
+                    if time.monotonic() >= next_sweep:
+                        self.purge_expired()
+                        next_sweep = time.monotonic() + self.retention.sweep_seconds
+                    else:
+                        with self._transaction():
+                            pass
+                except StoreUnavailable:
+                    stop_worker()
+                    return
+                self._stop.wait(min(HEARTBEAT_SECONDS, self.retention.sweep_seconds))
+
+        self._heartbeat = threading.Thread(target=maintain, name="tts-mysql-lease")
+        self._heartbeat.start()
+
+    def close(self) -> None:
+        """更新スレッドを停止し、自分がまだ所有するリースだけを解放する。"""
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        if self._heartbeat is not None:
+            self._heartbeat.join()
+        try:
+            with self._transaction() as (cursor, _, _):
+                cursor.execute("UPDATE tts_queue_guard SET owner_id=NULL, lease_ms=0 WHERE id=1")
+        except StoreUnavailable:
+            pass
+        finally:
+            if self._db.open:
+                self._db.close()
+
+    # ハッシュ用途を分離し、短い本文や呼び出し側のキーの平文を保存しない。
+    def _digest(self, purpose: str, *values) -> bytes:
+        encoded = json.dumps([purpose, *values], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        return hmac.digest(self._key, encoded, "sha256")
+
+    def _job_expiry(self, timestamp: int) -> int:
+        return timestamp + self.retention.job_seconds * 1000
+
+    # 時限に達した待機ジョブを終端にし、期限切れの実行ジョブの DB 内の本文も消去する。
+    def _expire_inputs(self, cursor, timestamp: int) -> None:
+        cursor.execute(
+            """UPDATE tts_jobs SET state='expired', error='deadline_exceeded',
+               synthesis_text=NULL, finished_ms=%s, purge_ms=%s WHERE state='queued' AND deadline_ms<=%s""",
+            (timestamp, self._job_expiry(timestamp), timestamp),
+        )
+        cursor.execute(
+            "UPDATE tts_jobs SET synthesis_text=NULL WHERE state='running' AND input_expiry_ms<=%s",
+            (timestamp,),
+        )
+
+    def submit(self, consumer: str, key: str, request: JobRequest, accepted_ms: int) -> tuple[str, bool]:
+        """冪等再送を確定するか一件受付し、ID と再送フラグを返す。"""
+        fields = (request.text, request.language, request.voice, request.speed_milli)
+        request_key = self._digest("request", consumer, key)
+        fingerprint = self._digest("content", consumer, *fields)
+        cache_key = self._digest("audio", consumer, self.profile, FORMATS[consumer], *fields)
+        with self._transaction() as (cursor, guard, timestamp):
+            self._expire_inputs(cursor, timestamp)
+            cursor.execute("SELECT job_id, request_fingerprint, state, purge_ms FROM tts_jobs "
+                           "WHERE consumer=%s AND request_key=%s", (consumer, request_key))
+            existing = cursor.fetchone()
+            if existing and existing["purge_ms"] is not None and existing["purge_ms"] <= timestamp:
+                cursor.execute("DELETE FROM tts_jobs WHERE job_id=%s", (existing["job_id"],))
+                existing = None
+
+            # 優先度・時限だけを前倒しでき、入力撤去後も内容変更は衝突として扱う。
+            if existing:
+                if not hmac.compare_digest(existing["request_fingerprint"], fingerprint):
+                    raise RequestError("idempotency_conflict")
+                if existing["state"] == "queued" and request.deadline_ms > timestamp:
+                    cursor.execute(
+                        """UPDATE tts_jobs SET priority=LEAST(priority,%s), deadline_ms=LEAST(deadline_ms,%s)
+                           WHERE job_id=%s""",
+                        (request.priority, request.deadline_ms, existing["job_id"]),
+                    )
+                return existing["job_id"], True
+
+            input_expiry = accepted_ms + self.retention.input_seconds * 1000
+            deadline = min(request.deadline_ms, input_expiry)
+            if deadline <= timestamp:
+                raise RequestError("invalid_deadline")
+            cursor.execute("SELECT artifact_id FROM tts_audio WHERE cache_key=%s AND expires_ms>%s",
+                           (cache_key, timestamp))
+            cached = cursor.fetchone()
+            if not cached:
+                cursor.execute("SELECT COUNT(*) AS pending FROM tts_jobs WHERE state='queued'")
+                if cursor.fetchone()["pending"] >= self.max_pending:
+                    raise RequestError("queue_full")
+
+            # 受付順はガード内の連番で固定し、接続先の自動採番に依存しない。
+            job_id, sequence = uuid.uuid4().hex, guard["sequence_no"] + 1
+            cursor.execute("UPDATE tts_queue_guard SET sequence_no=%s WHERE id=1", (sequence,))
+            cursor.execute(
+                """INSERT INTO tts_jobs (job_id, consumer, request_key, request_fingerprint, cache_key, profile,
+                   synthesis_text, language, voice, speed_milli, priority, sequence_no, deadline_ms,
+                   input_expiry_ms, state, created_ms, finished_ms, purge_ms, artifact_id, cache_hit)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (job_id, consumer, request_key, fingerprint, cache_key, self.profile, None if cached else request.text,
+                 request.language, request.voice, request.speed_milli, request.priority, sequence, deadline,
+                 input_expiry, "succeeded" if cached else "queued", accepted_ms, timestamp if cached else None,
+                 self._job_expiry(timestamp) if cached else None, cached["artifact_id"] if cached else None, int(bool(cached))),
+            )
+            return job_id, False
+
+    def claim(self) -> ClaimedJob | None:
+        """完了した音声を同じ内容に再利用し、残りから一件を優先度順に取得する。"""
+        with self._transaction() as (cursor, _, timestamp):
+            self._expire_inputs(cursor, timestamp)
+            cursor.execute(
+                """UPDATE tts_jobs j JOIN tts_audio a ON a.cache_key=j.cache_key
+                   SET j.state='succeeded', j.synthesis_text=NULL, j.finished_ms=%s,
+                       j.purge_ms=%s, j.artifact_id=a.artifact_id, j.cache_hit=1
+                   WHERE j.state='queued' AND a.expires_ms>%s""",
+                (timestamp, self._job_expiry(timestamp), timestamp),
+            )
+            cursor.execute("SELECT 1 FROM tts_jobs WHERE state='running' LIMIT 1")
+            if cursor.fetchone():
+                return None
+            cursor.execute(
+                """SELECT job_id, consumer, synthesis_text AS text, language, voice, speed_milli, priority, deadline_ms
+                   FROM tts_jobs WHERE state='queued' ORDER BY priority,deadline_ms,created_ms,sequence_no LIMIT 1"""
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            cursor.execute("UPDATE tts_jobs SET state='running', started_ms=%s WHERE job_id=%s",
+                           (timestamp, row["job_id"]))
+            return ClaimedJob(**row)
+
+    # 状態を変えても、既存の通常の取消と DELETE content は異なる契約として扱う。
+    def _cancel(self, cursor, job_id: str, timestamp: int) -> None:
+        cursor.execute(
+            """UPDATE tts_jobs SET state='cancelled', error='cancelled', cancel_requested=1,
+               synthesis_text=NULL, finished_ms=%s, purge_ms=%s WHERE job_id=%s AND state='queued'""",
+            (timestamp, self._job_expiry(timestamp), job_id),
+        )
+        cursor.execute("UPDATE tts_jobs SET cancel_requested=1, synthesis_text=NULL "
+                       "WHERE job_id=%s AND state='running'", (job_id,))
+
+    # 利用者の範囲とメタデータの TTL を全ての参照・停止操作で統一する。
+    @staticmethod
+    def _visible(cursor, consumer: str, job_id: str, timestamp: int) -> dict | None:
+        cursor.execute(
+            """SELECT state, profile, deadline_ms, created_ms, started_ms, finished_ms, error, cancel_requested,
+                      cache_hit, adapter_ms, encode_ms, provider_metrics, artifact_id
+               FROM tts_jobs WHERE consumer=%s AND job_id=%s AND (purge_ms IS NULL OR purge_ms>%s)""",
+            (consumer, job_id, timestamp),
+        )
+        return cursor.fetchone()
+
+    def cancel(self, consumer: str, job_id: str) -> bool:
+        """本人の待機または実行ジョブに取消を記録し、成功音声は保持する。"""
+        with self._transaction() as (cursor, _, timestamp):
+            self._expire_inputs(cursor, timestamp)
+            if self._visible(cursor, consumer, job_id, timestamp) is None:
+                return False
+            self._cancel(cursor, job_id, timestamp)
+            return True
+
+    # 親行と分割バイト列は一緒に削除し、旧 ID が将来の音声へ接続することを防ぐ。
+    @staticmethod
+    def _delete_artifact(cursor, artifact_id: str) -> None:
+        cursor.execute("DELETE FROM tts_audio_segments WHERE artifact_id=%s", (artifact_id,))
+        cursor.execute("DELETE FROM tts_audio WHERE artifact_id=%s", (artifact_id,))
+
+    def erase_content(self, consumer: str, job_id: str) -> bool:
+        """本文を消去して取消し、同じ内部音声を共有する参照からも即時に取得不能にする。"""
+        with self._transaction() as (cursor, _, timestamp):
+            self._expire_inputs(cursor, timestamp)
+            row = self._visible(cursor, consumer, job_id, timestamp)
+            if row is None:
+                return False
+            self._cancel(cursor, job_id, timestamp)
+            if row["artifact_id"]:
+                self._delete_artifact(cursor, row["artifact_id"])
+            return True
+
+    # 音声の明細は小さく分割する。インデックスに大きなデータを格納しない。
+    def _store_audio(self, cursor, job_id: str, cache_key: bytes, audio: bytes, timestamp: int) -> None:
+        cursor.execute("SELECT artifact_id FROM tts_audio WHERE cache_key=%s", (cache_key,))
+        previous = cursor.fetchone()
+        if previous:
+            self._delete_artifact(cursor, previous["artifact_id"])
+        cursor.execute("INSERT INTO tts_audio (artifact_id, cache_key, expires_ms, byte_count) VALUES (%s,%s,%s,%s)",
+                       (job_id, cache_key, timestamp + self.retention.audio_seconds * 1000, len(audio)))
+        for part, offset in enumerate(range(0, len(audio), AUDIO_PART_BYTES)):
+            cursor.execute("INSERT INTO tts_audio_segments (artifact_id, part, data) VALUES (%s,%s,%s)",
+                           (job_id, part, audio[offset:offset + AUDIO_PART_BYTES]))
+
+    def finish(self, job_id: str, audio: bytes | None, error: str | None, metrics: ProviderMetrics,
+               adapter_ms: int | None, encode_ms: int | None) -> None:
+        """現在の所有者だけが、原文消去と端末状態・音声を同じ取引で確定できる。"""
+        with self._transaction() as (cursor, _, timestamp):
+            cursor.execute("SELECT cache_key, deadline_ms, cancel_requested FROM tts_jobs "
+                           "WHERE job_id=%s AND state='running'", (job_id,))
+            row = cursor.fetchone()
+            if row is None:
+                return
+            state, artifact_id = "failed", None
+            if row["cancel_requested"]:
+                state, error = "cancelled", "cancelled"
+            elif row["deadline_ms"] <= timestamp:
+                state, error = "expired", "deadline_exceeded"
+            elif audio is not None and 0 < len(audio) <= MAX_AUDIO_BYTES:
+                self._store_audio(cursor, job_id, row["cache_key"], audio, timestamp)
+                state, artifact_id = "succeeded", job_id
+            elif audio is not None:
+                error = "invalid_audio_size"
+            cursor.execute(
+                """UPDATE tts_jobs SET state=%s, error=%s, synthesis_text=NULL, finished_ms=%s, purge_ms=%s,
+                   artifact_id=%s, adapter_ms=%s, encode_ms=%s, provider_metrics=%s WHERE job_id=%s""",
+                (state, error, timestamp, self._job_expiry(timestamp), artifact_id,
+                 adapter_ms, encode_ms, json.dumps(asdict(metrics)), job_id),
+            )
+
+    def status(self, consumer: str, job_id: str) -> dict | None:
+        """メタデータ保管中の、本人のジョブ状態を返す。"""
+        with self._transaction() as (cursor, _, timestamp):
+            self._expire_inputs(cursor, timestamp)
+            row = self._visible(cursor, consumer, job_id, timestamp)
+            return job_status_view(row, consumer, job_id) if row else None
+
+    def audio(self, consumer: str, job_id: str) -> bytes | None:
+        """本人の未失効かつ完全なバイト列を一つの読み取りで得る。"""
+        with self._transaction() as (cursor, _, timestamp):
+            row = self._visible(cursor, consumer, job_id, timestamp)
+            if row is None or row["state"] != "succeeded" or row["artifact_id"] is None:
+                return None
+            cursor.execute("SELECT byte_count FROM tts_audio WHERE artifact_id=%s AND expires_ms>%s",
+                           (row["artifact_id"], timestamp))
+            artifact = cursor.fetchone()
+            if artifact is None:
+                return None
+            cursor.execute("SELECT data FROM tts_audio_segments WHERE artifact_id=%s ORDER BY part",
+                           (row["artifact_id"],))
+            audio = b"".join(part["data"] for part in cursor.fetchall())
+            return audio if len(audio) == artifact["byte_count"] else None
+
+    def purge_expired(self) -> tuple[int, int]:
+        """期限切れ本文を消去し、音声8件・端末メタデータ512件まで物理削除する。"""
+        with self._transaction() as (cursor, _, timestamp):
+            self._expire_inputs(cursor, timestamp)
+            cursor.execute("SELECT artifact_id FROM tts_audio WHERE expires_ms<=%s ORDER BY expires_ms LIMIT 8",
+                           (timestamp,))
+            artifacts = cursor.fetchall()
+            for artifact in artifacts:
+                self._delete_artifact(cursor, artifact["artifact_id"])
+            cursor.execute("DELETE FROM tts_jobs WHERE purge_ms<=%s ORDER BY purge_ms LIMIT 512", (timestamp,))
+            return len(artifacts), cursor.rowcount

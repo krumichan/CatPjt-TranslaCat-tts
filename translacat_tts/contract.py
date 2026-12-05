@@ -1,0 +1,132 @@
+"""合成要求、音声形式、プロバイダー間で共有する型。"""
+
+import threading
+import time
+from dataclasses import dataclass
+
+
+MAX_TEXT = 160
+MAX_AUDIO_BYTES = 8 * 1024 * 1024
+LL_DEADLINE_MS = 30_000
+MAX_NOVEL_DEADLINE_MS = 86_400_000
+LOW_BUFFER_MS = 10_000
+FORMATS = {"ll": "wav", "novel": "opus"}
+CONTENT_TYPES = {"wav": "audio/wav", "opus": "audio/ogg; codecs=opus"}
+
+
+class RequestError(ValueError):
+    """API クライアントに公開できる入力エラー。"""
+
+
+class ProviderError(Exception):
+    """本文や認証情報を含まない、固定コードの処理エラー。"""
+
+
+class WorkStopped(ProviderError):
+    """中断要求か処理時限により生成を停止した。"""
+
+
+@dataclass(frozen=True)
+class ClaimedJob:
+    """ストレージがワーカーに引き渡す一件の合成。DB の行形式を公開しない。"""
+
+    job_id: str
+    consumer: str
+    text: str
+    language: str
+    voice: str
+    speed_milli: int
+    priority: int
+    deadline_ms: int
+
+
+@dataclass(frozen=True)
+class JobRequest:
+    """一回の生成で処理する音声区間と、その優先度・時限。"""
+
+    text: str
+    language: str
+    voice: str
+    speed_milli: int
+    priority: int
+    deadline_ms: int
+
+    @classmethod
+    def parse(cls, body: dict, consumer: str, accepted_ms: int, voices: set[str]) -> "JobRequest":
+        """要求を検証し、利用者の種類に応じた優先度と絶対時限を計算する。"""
+        # 合成内容の境界を固定して、長いバッチが一回の生成を占有しないようにする。
+        allowed = {"text", "language", "voice", "speed", "mode", "buffer_ms", "deadline_ms"}
+        if not isinstance(body, dict) or set(body) - allowed:
+            raise RequestError("invalid_fields")
+        text = body.get("text")
+        language = body.get("language")
+        voice = body.get("voice")
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
+            raise RequestError("invalid_text")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise RequestError("invalid_text") from None
+        if language not in ("ja", "en", "ko"):
+            raise RequestError("invalid_language")
+        if not isinstance(voice, str) or voice not in voices:
+            raise RequestError("invalid_voice")
+        speed = body.get("speed", 1)
+        if type(speed) not in (int, float) or not 0.5 <= speed <= 2.0:
+            raise RequestError("invalid_speed")
+        speed_milli = round(1000 * speed)
+
+        # 利用者ごとの優先度をサーバーで決め、LL の時限を受付から30秒に制限する。
+        mode = body.get("mode")
+        buffer_ms = body.get("buffer_ms")
+        if consumer == "ll":
+            if mode not in (None, "listening") or "buffer_ms" in body:
+                raise RequestError("invalid_mode")
+            priority, max_age = 0, LL_DEADLINE_MS
+        elif mode == "batch" and "buffer_ms" not in body:
+            priority, max_age = 2, MAX_NOVEL_DEADLINE_MS
+        elif mode == "playback" and type(buffer_ms) is int and 0 <= buffer_ms <= 3_600_000:
+            priority, max_age = int(buffer_ms >= LOW_BUFFER_MS), MAX_NOVEL_DEADLINE_MS
+        else:
+            raise RequestError("invalid_mode")
+        deadline_ms = body.get("deadline_ms", accepted_ms + max_age)
+        if type(deadline_ms) is not int or deadline_ms <= 0:
+            raise RequestError("invalid_deadline")
+        return cls(text, language, voice, speed_milli, priority, min(deadline_ms, accepted_ms + max_age))
+
+
+@dataclass
+class ProviderMetrics:
+    """試行の観測値。供給元が報告していない項目は None を保持する。"""
+
+    cold_start_ms: int | None = None
+    provider_queue_ms: int | None = None
+    provider_execution_ms: int | None = None
+    provider_cost_usd_micros: int | None = None
+
+
+@dataclass(frozen=True)
+class WorkWindow:
+    """同一試行内で共有する停止条件と単調時計の期限。"""
+
+    deadline: float
+    cancelled: threading.Event
+
+    def remaining(self) -> float:
+        """残り秒を返し、停止条件を満たした時点で固定コードを送出する。"""
+        if self.cancelled.is_set():
+            raise WorkStopped("cancelled")
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorkStopped("deadline_exceeded")
+        return remaining
+
+
+def now_ms() -> int:
+    """永続化と API で共有する Unix 時刻をミリ秒で返す。"""
+    return time.time_ns() // 1_000_000
+
+
+def elapsed_ms(start: float) -> int:
+    """単調時計の開始値から経過ミリ秒を返す。"""
+    return round((time.monotonic() - start) * 1_000)

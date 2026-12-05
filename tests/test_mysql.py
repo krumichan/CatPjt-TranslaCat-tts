@@ -1,0 +1,230 @@
+"""所有者を限定した MySQL 8.4 ソケットでキュー・保管期限・HTTP 互換を検証する。"""
+
+import os
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from pymysql.err import OperationalError
+
+from tests import test_contract as contract
+from translacat_tts.contract import JobRequest, ProviderMetrics, RequestError, now_ms
+from translacat_tts.mysql_config import MysqlConfig, Retention, fingerprint_key
+from translacat_tts.mysql_store import AUDIO_PART_BYTES, MysqlStore
+from translacat_tts.service import JOBS, configured_service
+from translacat_tts.store import StoreUnavailable
+
+
+MYSQL_ENABLED = os.getenv("TTS_TEST_MYSQL") == "1"
+
+
+def fixture_reset() -> MysqlConfig:
+    """JobId 所有の専用ソケットと合成 schema だけを初期化する。"""
+    config = MysqlConfig.from_environment()
+    base = Path(os.environ["TTS_TEST_ROOT"]).resolve(strict=True)
+    socket = Path(config.socket).resolve(strict=True) if config.socket else None
+    if (config.database != "translacat_tts_fixture" or socket is None or not socket.is_relative_to(base)
+            or not (base / "mysql-tts-fixture.marker").is_file()):
+        raise RuntimeError("expected_owned_mysql_fixture")
+    with config.connect() as db, db.cursor() as cursor:
+        cursor.execute("SELECT owner_id FROM tts_queue_guard WHERE id=1")
+        if cursor.fetchone()["owner_id"]:
+            raise RuntimeError("previous_mysql_test_still_owns_fixture")
+        for table in ("tts_audio_segments", "tts_audio", "tts_jobs"):
+            cursor.execute(f"DELETE FROM {table}")
+        db.commit()
+    return config
+
+
+@unittest.skipUnless(MYSQL_ENABLED, "isolated MySQL fixture not configured")
+class MysqlContractTest(contract.ContractTest):
+    """SQLite と同じ HTTP 契約を MySQL で再生し、並行受付と削除を追加する。"""
+
+    def _make_store(self):
+        return MysqlStore(fixture_reset(), "runpod/fixture-v1", 500, Retention(), fingerprint_key())
+
+    def test_concurrent_unique_and_duplicate_receipts(self):
+        """実行中の一件を保持し、同時 POST の集合と一回の重複受付を確認する。"""
+        self._submit("ll", "blocking", "hold")
+        contract.await_condition(lambda: len(self.mock.calls) == 1)
+        barrier = threading.Barrier(24)
+
+        def submit(index):
+            """全呼び出しを同時に解放し、同一キーと独自キーを混在させる。"""
+            barrier.wait(timeout=5)
+            key, text = ("same-opaque-key", "同じ質問") if index < 12 else (f"unique-{index}", f"質問 {index}")
+            return self._submit("ll", key, text)
+
+        with ThreadPoolExecutor(max_workers=24) as pool:
+            results = list(pool.map(submit, range(24)))
+        shared, unique = results[:12], results[12:]
+        self.assertEqual(sorted(code for code, _, _ in shared), [200] * 11 + [202])
+        self.assertEqual(len({job["job_id"] for _, _, job in shared}), 1)
+        self.assertTrue(all(code == 202 for code, _, _ in unique))
+        self.assertEqual(len({job["job_id"] for _, _, job in results}), 13)
+        self.assertEqual(len(self.mock.calls), 1)
+        self.mock.release.set()
+
+    def test_erase_preserves_contract_and_revokes_only_its_artifact(self):
+        """取消の契約を保ち、削除は他利用者の音声と新しい成果物に波及させない。"""
+        body = "フィクスチャ専用の原文です。"
+        original = self._terminal("ll", self._submit("ll", "opaque-1", body)[2])
+        alias = self._submit("ll", "opaque-2", body)[2]
+        novel = self._terminal("novel", self._submit("novel", "opaque-1", body, mode="batch")[2])
+        first = f"{JOBS}/{original['job_id']}"
+        second = f"{JOBS}/{alias['job_id']}"
+        other = f"{JOBS}/{novel['job_id']}"
+        self.assertTrue(alias["cache_hit"])
+        self.assertEqual(contract.request(self.port, "DELETE", first, "ll")[2]["state"], "succeeded")
+        self.assertEqual(contract.request(self.port, "GET", first + "/audio", "ll")[0], 200)
+        self.assertEqual(contract.request(self.port, "DELETE", first + "/content", "novel")[0], 404)
+
+        # 同じ成果物の別名は取り消すが、別の consumer と新規成果物を保持する。
+        for _ in range(2):
+            self.assertEqual(contract.request(self.port, "DELETE", first + "/content", "ll")[0], 200)
+        for path in (first, second):
+            self.assertEqual(contract.request(self.port, "GET", path + "/audio", "ll")[0], 409)
+        self.assertEqual(contract.request(self.port, "GET", other + "/audio", "novel")[0], 200)
+        self.assertEqual(self._submit("ll", "opaque-1", body)[0], 200)
+        self.assertEqual(self._submit("ll", "opaque-1", "違う原文")[0], 409)
+        new = self._terminal("ll", self._submit("ll", "opaque-3", body)[2])
+        self.assertFalse(new["cache_hit"])
+        self.assertEqual(new["state"], "succeeded")
+        self.assertEqual(contract.request(self.port, "GET", first + "/audio", "ll")[0], 409)
+
+    def test_erase_waiting_and_running_content(self):
+        """待機原文を消し、実行中の削除が供給元停止と公開抑止に結び付くことを確認する。"""
+        running = self._submit("ll", "active", "cancel running")[2]
+        contract.await_condition(lambda: len(self.mock.calls) == 1)
+        waiting = self._submit("ll", "will-erase", "待っている合成用テキスト")[2]
+        reply = contract.request(self.port, "DELETE", f"{JOBS}/{waiting['job_id']}/content", "ll")[2]
+        self.assertEqual(reply["state"], "cancelled")
+        contract.request(self.port, "DELETE", f"{JOBS}/{running['job_id']}/content", "ll")
+        self.assertEqual(self._terminal("ll", running)["state"], "cancelled")
+        self.assertEqual(self.mock.cancels, ["0"])
+        self.assertEqual(len(self.mock.calls), 1)
+
+    def test_mysql_environment_entrypoint(self):
+        """runtime 資格情報と loopback Runpod だけで MySQL 構成のアプリを起動できる。"""
+        # 共通の app 組み立てから所有権・sweep のライフサイクルを実際に起動する。
+        self.worker.close()
+        self.store.close()
+        env = {
+            "TTS_LL_TOKEN": contract.TOKENS["ll"], "TTS_NOVEL_TOKEN": contract.TOKENS["novel"],
+            "TTS_PROFILE_REVISION": "configured-fixture", "TTS_WORK_DIR": str(self.root), "TTS_STORAGE": "mysql",
+            "TTS_PROVIDER": "runpod", "TTS_RUNPOD_URL": f"http://127.0.0.1:{self.mock.server_port}",
+            "TTS_RUNPOD_TOKEN": "isolated-runpod-token", "TTS_VOICES": contract.VOICE,
+        }
+        with patch.dict(os.environ, env), configured_service() as (app, _), contract.serving_api(app) as port:
+            self.assertEqual(contract.request(port, "GET", "/healthz", None)[0], 200)
+            body = {"text": "試験用の音声です", "voice": contract.VOICE, "language": "ja"}
+            code, _, job = contract.request(port, "POST", JOBS, "ll", body, "opaque-configured")
+            self.assertEqual(code, 202)
+            path = f"{JOBS}/{job['job_id']}"
+
+            def completed():
+                """公開された WAV がダウンロード可能になったか確認する。"""
+                return contract.request(port, "GET", path + "/audio", "ll")[0] == 200
+
+            contract.await_condition(completed)
+            self.assertEqual(contract.request(port, "DELETE", path + "/content", "ll")[0], 200)
+            self.assertEqual(contract.request(port, "GET", path + "/audio", "ll")[0], 409)
+
+
+@unittest.skipUnless(MYSQL_ENABLED, "isolated MySQL fixture not configured")
+class MysqlStorageTest(unittest.TestCase):
+    """DB の実データとリースの期限を検証する。"""
+
+    def setUp(self):
+        """自分のテストスキーマを空にする。"""
+        self.config = fixture_reset()
+        self.key = fingerprint_key()
+
+    def _store(self, retention=Retention(), key=None) -> MysqlStore:
+        """テストだけで指定する TTL と鍵で独立した接続を開く。"""
+        return MysqlStore(self.config, "fixture", 500, retention, self.key if key is None else key)
+
+    def _submit(self, store, key, text, *, accepted=None):
+        """小説の一段落をテスト用に受け付ける。"""
+        timestamp = now_ms() if accepted is None else accepted
+        body = {"text": text, "language": "ja", "voice": contract.VOICE, "mode": "batch"}
+        request = JobRequest.parse(body, "novel", timestamp, {contract.VOICE})
+        return store.submit("novel", key, request, timestamp)
+
+    def test_recovery_and_fencing(self):
+        """期限切れ所有者を置換し、中断済みの合成は再実行しない。"""
+        initial = self._store()
+        self.addCleanup(initial.close)
+        running, _ = self._submit(initial, "running-opaque", "実行開始済み")
+        queued, _ = self._submit(initial, "queued-opaque", "まだ待機中")
+        self.assertEqual(initial.claim().job_id, running)
+        with self.assertRaisesRegex(ValueError, "tts_store_already_owned"):
+            self._store()
+        with self.config.connect() as db, db.cursor() as cursor:
+            cursor.execute("UPDATE tts_queue_guard SET lease_ms=0 WHERE id=1")
+            db.commit()
+        second = self._store()
+        self.addCleanup(second.close)
+        with self.assertRaises(StoreUnavailable):
+            initial.finish(running, b"late", None, ProviderMetrics(), 1, 1)
+        self.assertEqual(second.status("novel", running)["error"], "worker_interrupted")
+        self.assertEqual(self._submit(second, "running-opaque", "実行開始済み"), (running, True))
+        self.assertEqual(second.claim().job_id, queued)
+        second.close()
+        with self.assertRaisesRegex(ValueError, "tts_fingerprint_key_mismatch"):
+            self._store(key=b"X" * 32)
+
+    def test_runtime_cannot_apply_schema_changes(self):
+        """実行アカウントの DDL 拒否を同じ専用 DB 内で確認する。"""
+        with self.config.connect() as db, db.cursor() as cursor:
+            with self.assertRaises(OperationalError) as denied:
+                cursor.execute("CREATE TABLE unexpected_runtime_fixture (id INT PRIMARY KEY)")
+            self.assertEqual(denied.exception.args[0], 1142)
+
+    def test_declared_retention_chunks_and_key_reuse(self):
+        """期限を実時計で進めて論理失効、分割削除、冪等 TTL 後の再受付を確認する。"""
+        store = self._store(Retention(input_seconds=1, audio_seconds=1, job_seconds=3, sweep_seconds=1))
+        self.addCleanup(store.close)
+        job, _ = self._submit(store, "processed-opaque", "保持試験 🧪")
+        self.assertEqual(store.claim().job_id, job)
+        audio = bytes(range(256)) * (AUDIO_PART_BYTES // 128 + 1)
+        store.finish(job, audio, None, ProviderMetrics(), 1, 1)
+        self.assertEqual(store.audio("novel", job), audio)
+        with self.config.connect() as db, db.cursor() as cursor:
+            cursor.execute("SELECT synthesis_text, request_key FROM tts_jobs WHERE job_id=%s", (job,))
+            record = cursor.fetchone()
+            self.assertIsNone(record["synthesis_text"])
+            self.assertEqual(len(record["request_key"]), 32)
+            self.assertNotEqual(record["request_key"], b"processed-opaque")
+            cursor.execute("SELECT COUNT(*) AS n FROM tts_audio_segments WHERE artifact_id=%s", (job,))
+            self.assertEqual(cursor.fetchone()["n"], 3)
+
+        # 入力 TTL は長い batch の期限より優先し、音声 TTL 後もメタデータを残す。
+        accepted = now_ms()
+        expires, _ = self._submit(store, "too-old", "受付から期限が過ぎる", accepted=accepted)
+        self.assertEqual(store.status("novel", expires)["deadline_ms"], accepted + 1000)
+        contract.await_condition(lambda: store.audio("novel", job) is None, seconds=4)
+        self.assertEqual(store.status("novel", job)["state"], "succeeded")
+        self.assertEqual(store.purge_expired()[0], 1)
+        contract.await_condition(lambda: store.status("novel", expires)["state"] == "expired", seconds=4)
+        with self.assertRaisesRegex(RequestError, "idempotency_conflict"):
+            self._submit(store, "processed-opaque", "違う内容")
+
+        # 古いジョブの API 可視性と DB の物理行を確認してから同じキーを再使用する。
+        contract.await_condition(lambda: store.status("novel", job) is None, seconds=5)
+        self.assertGreaterEqual(store.purge_expired()[1], 1)
+        with self.config.connect() as db, db.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS n FROM tts_audio_segments WHERE artifact_id=%s", (job,))
+            self.assertEqual(cursor.fetchone()["n"], 0)
+            cursor.execute("SELECT COUNT(*) AS n FROM tts_jobs WHERE job_id=%s", (job,))
+            self.assertEqual(cursor.fetchone()["n"], 0)
+        new, duplicate = self._submit(store, "processed-opaque", "新しい内容")
+        self.assertFalse(duplicate)
+        self.assertNotEqual(new, job)
+
+
+if __name__ == "__main__":
+    unittest.main()
