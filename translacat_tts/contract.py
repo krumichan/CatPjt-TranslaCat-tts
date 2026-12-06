@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 MAX_TEXT = 160
 MAX_AUDIO_BYTES = 8 * 1024 * 1024
-LL_DEADLINE_MS = 30_000
+LL_DEADLINE_MS = 45_000
 MAX_NOVEL_DEADLINE_MS = 86_400_000
 LOW_BUFFER_MS = 10_000
 FORMATS = {"ll": "wav", "novel": "opus"}
@@ -76,7 +76,7 @@ class JobRequest:
             raise RequestError("invalid_speed")
         speed_milli = round(1000 * speed)
 
-        # 利用者ごとの優先度をサーバーで決め、LL の時限を受付から30秒に制限する。
+        # 利用者ごとの優先度を決め、LL の時限には GPU のコールドスタートを含める。
         mode = body.get("mode")
         buffer_ms = body.get("buffer_ms")
         if consumer == "ll":

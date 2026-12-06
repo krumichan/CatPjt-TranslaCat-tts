@@ -247,7 +247,7 @@ class ContractTest(unittest.TestCase):
         ll = self._submit("ll", "listening", "聞き取りのテストです。", mode="listening")[2]
         novel = self._submit("novel", "urgent", "小説の合成テストです。", mode="playback",
                              buffer_ms=500, deadline_ms=offered + 10_000)[2]
-        self.assertEqual(ll["deadline_ms"] - ll["accepted_ms"], 30_000)
+        self.assertEqual(ll["deadline_ms"] - ll["accepted_ms"], 45_000)
         self.assertEqual(self._terminal("novel", expiry)["state"], "expired")
         self.mock.release.set()
 
