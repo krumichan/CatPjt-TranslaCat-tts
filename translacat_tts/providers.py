@@ -4,12 +4,21 @@ import base64
 import binascii
 import json
 import re
+from http.client import HTTPException
 from typing import Protocol
-from urllib.error import URLError
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .contract import MAX_AUDIO_BYTES, ClaimedJob, ProviderError, ProviderMetrics, WorkWindow, now_ms
+
+
+RUNPOD_STATUS_ATTEMPTS = 3
+RUNPOD_STATUS_TIMEOUT_SECONDS = 4.0
+
+
+class _RetryableStatusError(ProviderError):
+    """同じ実行 ID の照会を再試行できる一時エラー。"""
 
 
 class Provider(Protocol):
@@ -57,7 +66,19 @@ class RunpodProvider:
                 result = json.loads(body)
                 if isinstance(result, dict):
                     return result
-        except (OSError, URLError, ValueError, RecursionError):
+        except HTTPError as error:
+            # 一時的な HTTP 障害だけを照会の再試行対象にする。認可拒否はその場で返す。
+            status = error.code
+            error.close()
+            if method == "GET" and (status in (408, 429) or 500 <= status < 600):
+                raise _RetryableStatusError("runpod_unavailable") from None
+            raise ProviderError("runpod_unavailable") from None
+        except (OSError, HTTPException):
+            # 応答が途切れても生成依頼と取消は再送しない。
+            if method == "GET":
+                raise _RetryableStatusError("runpod_unavailable") from None
+            raise ProviderError("runpod_unavailable") from None
+        except (ValueError, RecursionError):
             raise ProviderError("runpod_unavailable") from None
         raise ProviderError("invalid_runpod_response")
 
@@ -84,7 +105,7 @@ class RunpodProvider:
             while response.get("status") in ("IN_QUEUE", "IN_PROGRESS"):
                 self._record(response, metrics)
                 window.cancelled.wait(min(self._poll_seconds, window.remaining()))
-                response = self._request(f"/status/{route_id}", "GET", min(2.0, window.remaining()))
+                response = self._poll_status(route_id, window)
             terminal = response.get("status") in ("COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED")
             self._record(response, metrics)
             window.remaining()
@@ -108,6 +129,17 @@ class RunpodProvider:
                     self._record(self._request(f"/cancel/{route_id}", "POST", 1.0, {}), metrics)
                 except ProviderError:
                     pass
+
+    # 受付済みの ID を照会する。再試行の待機も元の期限を共有し、取消を優先する。
+    def _poll_status(self, route_id: str, window: WorkWindow) -> dict:
+        for attempt in range(1, RUNPOD_STATUS_ATTEMPTS + 1):
+            try:
+                timeout = min(RUNPOD_STATUS_TIMEOUT_SECONDS, window.remaining())
+                return self._request(f"/status/{route_id}", "GET", timeout)
+            except _RetryableStatusError:
+                if attempt == RUNPOD_STATUS_ATTEMPTS:
+                    raise
+                window.cancelled.wait(min(self._poll_seconds, window.remaining()))
 
     # Worker の追加報告と Runpod の待ち時間を区別し、不明値を埋めない。
     @staticmethod
