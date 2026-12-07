@@ -97,11 +97,14 @@ class MysqlContractTest(contract.ContractTest):
 
     def test_erase_waiting_and_running_content(self):
         """待機原文を消し、実行中の削除が供給元停止と公開抑止に結び付くことを確認する。"""
+        # 先に実行レーンを使って待機中の削除を再現する。待機した原文は新しい合成を開始しない。
         running = self._submit("ll", "active", "cancel running")[2]
         contract.await_condition(lambda: len(self.mock.calls) == 1)
         waiting = self._submit("ll", "will-erase", "待っている合成用テキスト")[2]
         reply = contract.request(self.port, "DELETE", f"{JOBS}/{waiting['job_id']}/content", "ll")[2]
         self.assertEqual(reply["state"], "cancelled")
+
+        # 実行中の原文は、保存された状態だけでなく供給元まで中断が届いたことを確認する。
         contract.request(self.port, "DELETE", f"{JOBS}/{running['job_id']}/content", "ll")
         self.assertEqual(self._terminal("ll", running)["state"], "cancelled")
         self.assertEqual(self.mock.cancels, ["0"])
