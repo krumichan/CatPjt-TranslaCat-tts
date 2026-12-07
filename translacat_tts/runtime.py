@@ -6,10 +6,11 @@ from pathlib import Path
 
 from .app import create_app
 from .config import read_configuration
+from .ffmpeg_encoder import Encoder
 from .native_qwen import QwenProvider
 from .providers import RunpodProvider
 from .store import Store
-from .worker import Encoder, Worker
+from .worker import Worker
 
 
 @contextmanager
