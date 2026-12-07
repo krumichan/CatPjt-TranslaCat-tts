@@ -1,11 +1,10 @@
-"""合成の共通境界と Runpod の非同期アダプター。"""
+"""Runpod の非同期アダプター。"""
 
 import base64
 import binascii
 import json
 import re
 from http.client import HTTPException
-from typing import Protocol
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -21,16 +20,6 @@ class _RetryableStatusError(ProviderError):
     """同じ実行 ID の照会を再試行できる一時エラー。"""
 
 
-class Provider(Protocol):
-    """合成処理の結果として PCM WAV バイト列を返す。"""
-
-    def synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
-        """一つの区間を生成し、利用できる試行メトリクスをその場で記録する。"""
-
-    def close(self) -> None:
-        """サービス停止時に所有するプロセスを解放する。"""
-
-
 class NoRedirect(HTTPRedirectHandler):
     """認証ヘッダーを別ホストへ転送させない。"""
 
@@ -43,12 +32,22 @@ class RunpodProvider:
 
     def __init__(self, base: str, token: str, poll_seconds: float = 0.25):
         """本番 API ホストまたは検証用の loopback エンドポイントを選定する。"""
+        # 資格情報を保持する前に、受け付ける本番 URL と隔離テストの接続先を検査する。
         parsed = urlsplit(base)
         remote = re.fullmatch(r"https://api\.runpod\.ai/v2/[A-Za-z0-9_-]+", base)
-        local = (parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port is not None
-                 and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment)
+        local = (
+            parsed.scheme == "http"
+            and parsed.hostname == "127.0.0.1"
+            and parsed.port is not None
+            and not parsed.username
+            and not parsed.password
+            and not parsed.query
+            and not parsed.fragment
+        )
         if not (remote or local) or not token:
             raise ValueError("invalid_runpod_config")
+
+        # 検査済みホスト用に構成し、クライアントが環境プロキシやリダイレクトで資格情報を転送しないようにする。
         self._base = base.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         self._http = build_opener(ProxyHandler({}), NoRedirect())
@@ -58,6 +57,7 @@ class RunpodProvider:
     def _request(self, path: str, method: str, timeout: float, payload: dict | None = None) -> dict:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         request = Request(self._base + path, method=method, data=data, headers=self._headers)
+        # Base64 の最大長に応答メタデータの分を加える。JSON に渡す前に一バイト余分に読み、上限超過を識別する。
         max_response = ((MAX_AUDIO_BYTES + 2) // 3) * 4 + 65_536
         try:
             with self._http.open(request, timeout=timeout) as response:
@@ -94,6 +94,7 @@ class RunpodProvider:
             "policy": {"executionTimeout": max(5000, budget_ms), "ttl": max(10_000, budget_ms)},
         }
         response = self._request("/run", "POST", min(2.0, window.remaining()), payload)
+        # 受理された ID を検証してから照会・取消パスを作る。ID が得られない場合も同じ生成要求を送信し直さない。
         remote_id = response.get("id")
         if not isinstance(remote_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote_id):
             raise ProviderError("invalid_runpod_id")
@@ -108,6 +109,7 @@ class RunpodProvider:
                 response = self._poll_status(route_id, window)
             terminal = response.get("status") in ("COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED")
             self._record(response, metrics)
+            # 上流が完了していてもローカルの取消・時限を優先し、失効後の音声を保存へ渡さない。
             window.remaining()
             if response.get("status") != "COMPLETED":
                 raise ProviderError("runpod_job_failed")
@@ -123,6 +125,7 @@ class RunpodProvider:
                 except (ValueError, binascii.Error):
                     pass
             raise ProviderError("invalid_runpod_audio")
+        # 終端未確認時だけ供給元の実行を止める。取消の通信失敗で元のエラーを置き換えない。
         finally:
             if not terminal:
                 try:
@@ -152,6 +155,8 @@ class RunpodProvider:
             "cold_start_ms": output.get("cold_start_ms"),
             "provider_cost_usd_micros": output.get("provider_cost_usd_micros"),
         }
+
+        # 真偽値や文字列は計測値に変換しない。JSON の整数精度で扱える範囲だけ反映する。
         for field, value in values.items():
             if type(value) is int and 0 <= value <= 2**53 - 1:
                 setattr(metrics, field, value)

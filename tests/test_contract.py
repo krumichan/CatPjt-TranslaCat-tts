@@ -52,6 +52,8 @@ def ogg_packets(data: bytes):
     while offset < len(data):
         if data[offset:offset + 4] != b"OggS" or len(data) - offset < 27:
             raise ValueError("invalid_ogg_page")
+
+        # lacing を先に読み、255 バイトの区間は次の区間へ持ち越してからパケットを返す。
         start = offset + 27
         segments = data[start:start + data[offset + 26]]
         offset = start + len(segments)
@@ -61,6 +63,8 @@ def ogg_packets(data: bytes):
             if length < 255:
                 yield bytes(packet)
                 packet.clear()
+
+    # 末尾の一部しか読めなかったページやパケットを成功として扱わない。
     if offset != len(data) or packet:
         raise ValueError("incomplete_ogg_packet")
 
@@ -74,6 +78,8 @@ def opus_packet_ms(packet: bytes) -> float:
         frame_ms = (10, 20)[configuration & 1]
     else:
         frame_ms = (2.5, 5, 10, 20)[configuration & 3]
+
+    # 各 TOC の設定で選んだ一フレームの時間に、パケットのモードで決まるフレーム数を掛ける。
     frames = (1, 2, 2, packet[1] & 63)[mode]
     return frame_ms * frames
 
@@ -101,6 +107,7 @@ def serving_api(app):
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
         thread.start()
         try:
+            # 待ち受けが確認できるまでは URL を渡さず、未起動と API 障害を区別する。
             await_condition(lambda: server.started)
             yield port
         finally:
@@ -118,6 +125,8 @@ def request(port, method, path, consumer, body=None, key=None):
         body = json.dumps(body)
     if key:
         headers["Idempotency-Key"] = key
+
+    # 本文は媒体型に従い JSON またはバイト列で返す。取得に失敗してもソケットを閉じる。
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         connection.request(method, path, body, headers)
@@ -136,6 +145,7 @@ def await_condition(check, seconds=5):
         result = check()
         if result:
             return result
+
         time.sleep(0.01)
     raise AssertionError("condition timed out")
 
@@ -160,6 +170,8 @@ class RunpodMock(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer isolated-runpod-token":
             self._send({}, 401)
             return
+
+        # 先に依頼を記録する。応答を失う試験でも供給元が一度処理したことを観測できるようにする。
         if self.path == "/run":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             identifier = str(len(self.server.calls))
@@ -167,6 +179,7 @@ class RunpodMock(BaseHTTPRequestHandler):
             if body["input"]["text"] == "transport lost":
                 self._send({}, 503)
                 return
+
             self._send({"id": identifier, "status": "IN_QUEUE"})
         elif self.path.startswith("/cancel/"):
             self.server.cancels.append(self.path.rsplit("/", 1)[1])
@@ -179,6 +192,8 @@ class RunpodMock(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer isolated-runpod-token":
             self._send({}, 401)
             return
+
+        # 以前の受付で採番した ID からシナリオを再現し、別の実行に状態を混ぜない。
         identifier = self.path.rsplit("/", 1)[1]
         text = self.server.calls[int(identifier)]["input"]["text"]
         if (text == "hold" and not self.server.release.is_set()) or text in ("cancel running", "running timeout"):
@@ -205,6 +220,8 @@ class ContractTest(unittest.TestCase):
         mock.wav_b64 = base64.b64encode(tone()).decode("ascii")
         self.mock = mock
         mock_port = self.enterContext(serving(mock))
+
+        # 供給元とストアを先に立ち上げ、ワーカーが必要な資源を利用できる状態で受付を始める。
         self.store = self._make_store()
         self.addCleanup(self.store.close)
         ffmpeg = os.getenv("TTS_FFMPEG", "ffmpeg")
@@ -213,6 +230,8 @@ class ContractTest(unittest.TestCase):
         self.worker = worker
         worker.thread.start()
         self.addCleanup(worker.close)
+
+        # HTTP を最後に登録すると、テスト終了時は HTTP、ワーカー、ストアの順に停止する。
         self.port = self.enterContext(serving_api(create_app(
             TOKENS, {VOICE}, worker, getattr(self.store, "erase_content", None),
         )))
@@ -325,6 +344,8 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(request(self.port, "GET", f"{JOBS}/{'0' * 32}", None)[0], 401)
         self.assertEqual(self._submit("ll", "long", "X" * 161)[0], 400)
         self.assertEqual(self._submit("ll", "past", "past", deadline_ms=now_ms() - 1)[0], 400)
+
+        # 受付を拒否する条件と、受付後の供給元エラーで費用が不明な場合を別々に確認する。
         fault = self._submit("ll", "fault", "provider failure")[2]
         result = self._terminal("ll", fault)
         self.assertEqual((result["state"], result["error"]), ("failed", "runpod_job_failed"))
@@ -333,12 +354,14 @@ class ContractTest(unittest.TestCase):
 
     def test_transport_loss_is_not_resent_and_timeout_requests_cancel(self):
         """受付結果が不明な依頼を再送せず、既知 ID の期限切れは供給元に通知する。"""
+        # ID が返らない要求は実行されたか分からないため、再照会が新しい合成を起こさないことを確認する。
         lost = self._submit("ll", "lost", "transport lost")[2]
         result = self._terminal("ll", lost)
         self.assertEqual((result["state"], result["error"]), ("failed", "runpod_unavailable"))
         self.assertEqual(self._submit("ll", "lost", "transport lost")[0], 200)
         self.assertEqual(len(self.mock.calls), 1)
 
+        # 供給元 ID を得た要求は期限切れまで待ち、その ID に対してだけ取消が届くことを確認する。
         in_flight = self._submit("ll", "running-timeout", "running timeout", deadline_ms=now_ms() + 700)[2]
         await_condition(lambda: len(self.mock.calls) == 2)
         result = self._terminal("ll", in_flight)
@@ -356,6 +379,8 @@ class ContractTest(unittest.TestCase):
             "TTS_RUNPOD_URL": f"http://127.0.0.1:{self.mock.server_port}", "TTS_RUNPOD_TOKEN": "isolated-runpod-token",
             "TTS_HOST": "127.0.0.1", "TTS_PORT": "0", "TTS_VOICES": VOICE, "TTS_LL_WAV_RATE": "24000",
         }
+
+        # 独立構成で本物の HTTP を経由し、生成完了後の WAV をデコードしてフレーム数で比較する。
         with patch.dict(os.environ, env), configured_service() as (app, _), serving_api(app) as port:
             self.assertEqual(request(port, "GET", "/healthz", None)[0], 200)
             body = {"text": "速度のテスト", "voice": VOICE, "language": "ja", "speed": 1.4}
@@ -366,6 +391,8 @@ class ContractTest(unittest.TestCase):
                                     if request(port, "GET", path, "ll")[2]["state"] == "succeeded" else None)
             with wave.open(io.BytesIO(audio), "rb") as pcm:
                 self.assertLess(pcm.getnframes(), 7_200)
+
+            # 同じ受付キーで速度を変える要求は元の出力を上書きせず、競合として返る。
             self.assertEqual(request(port, "POST", JOBS, "ll", {**body, "speed": 1.0}, "speed")[0], 409)
 
 
@@ -391,6 +418,8 @@ class StoreTest(unittest.TestCase):
                 self.assertEqual(store.claim().job_id, early)
             finally:
                 store.close()
+
+            # いったん所有権を解放してから復元し、実行中だった仕事と待機中の仕事を別々に確認する。
             recovered = Store(path, "fixture", 10)
             try:
                 previous = recovered.status("novel", early)
@@ -407,6 +436,8 @@ class StoreTest(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 db.executescript("CREATE TABLE other_business (id INTEGER); PRAGMA user_version = 1;")
             db.close()
+
+            # 初期化を拒否した後に他サービスのテーブルが残り、TTS 用へ置き換わっていないことを確認する。
             with self.assertRaisesRegex(ValueError, "unsupported_tts_schema"):
                 Store(path, "fixture", 10)
             with sqlite3.connect(path) as db:

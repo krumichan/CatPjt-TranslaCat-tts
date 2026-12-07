@@ -1,0 +1,53 @@
+"""HTTP から独立した、受付・照会・取消・内容消去の操作。"""
+
+from collections.abc import Callable
+
+from .contract import JobRequest
+from .worker import Worker
+
+
+class SynthesisJobs:
+    """利用者単位のストア操作と、確定後のワーカー通知をまとめる。"""
+
+    def __init__(self, worker: Worker, erase_content: Callable[[str, str], bool] | None):
+        """ワーカーと、対応するストアだけが提供する内容消去を受け取る。"""
+        self._worker = worker
+        self._erase_content = erase_content
+
+    @property
+    def can_erase(self) -> bool:
+        return self._erase_content is not None
+
+    def available(self) -> bool:
+        """合成を起こさず、受付に必要な常駐ワーカーの状態を確かめる。"""
+        return self._worker.thread.is_alive()
+
+    def submit(self, consumer: str, key: str, command: JobRequest, accepted_ms: int) -> tuple[dict | None, bool]:
+        """冪等な受付を永続化し、通知後の可視状態と再受付フラグを返す。"""
+        store = self._worker.store
+        job_id, duplicate = store.submit(consumer, key, command, accepted_ms)
+
+        # 受付が確定してから通知し、未確定のジョブを実行側に見せない。
+        self._worker.notify()
+        return store.status(consumer, job_id), duplicate
+
+    def cancel(self, consumer: str, job_id: str) -> None:
+        """本人の取消しが確定した場合だけ実行中の試行へ停止を伝える。"""
+        if self._worker.store.cancel(consumer, job_id):
+            self._worker.cancel_active(job_id)
+
+    def erase(self, consumer: str, job_id: str) -> bool:
+        """対応ストアで本人の内容を削除し、削除後に実行中の試行へ停止を伝える。"""
+        if self._erase_content is None or not self._erase_content(consumer, job_id):
+            return False
+
+        self._worker.cancel_active(job_id)
+        return True
+
+    def status(self, consumer: str, job_id: str) -> dict | None:
+        """本人から見える現在状態を返し、範囲外のジョブは公開しない。"""
+        return self._worker.store.status(consumer, job_id)
+
+    def audio(self, consumer: str, job_id: str) -> bytes | None:
+        """本人の確定済み音声だけをストアから取得する。"""
+        return self._worker.store.audio(consumer, job_id)

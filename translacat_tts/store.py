@@ -8,9 +8,10 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping
 
 from .contract import FORMATS, ClaimedJob, JobRequest, ProviderMetrics, RequestError, now_ms
+from .ports import StoreUnavailable
 
 
 SCHEMA_VERSION = 1
@@ -27,33 +28,6 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS job_order ON jobs (state, priority, deadline_ms, created_ms);
 """
-
-
-class JobStore(Protocol):
-    """合成サービス自身が所有する状態・音声・一回分の計測値の保存境界。"""
-
-    def submit(self, consumer: str, key: str, request: JobRequest, accepted_ms: int) -> tuple[str, bool]:
-        """利用者範囲の冪等キーを確定し、ジョブ ID と再受付フラグを返す。"""
-
-    def claim(self) -> ClaimedJob | None:
-        """期限と優先度に従って一件を原子的に取得し、実行中に進める。"""
-
-    def cancel(self, consumer: str, job_id: str) -> bool:
-        """本人の可視ジョブに停止を記録する。"""
-
-    def finish(self, job_id: str, audio: bytes | None, error: str | None, metrics: ProviderMetrics,
-               adapter_ms: int | None, encode_ms: int | None) -> None:
-        """時限と停止要求を再確認し、結果または失敗と計測値を一緒に確定する。"""
-
-    def status(self, consumer: str, job_id: str) -> dict | None:
-        """本人のジョブ状態を返す。"""
-
-    def audio(self, consumer: str, job_id: str) -> bytes | None:
-        """本人の確定済みオーディオを返す。"""
-
-
-class StoreUnavailable(RuntimeError):
-    """永続ストアに安全に接続できないか、実行権限を喪失した。"""
 
 
 def job_status_view(row: Mapping[str, Any], consumer: str, job_id: str) -> dict:
@@ -88,6 +62,7 @@ class Store:
         self._lock = threading.RLock()
         self._owner = sqlite3.connect(path.with_suffix(path.suffix + ".owner"), timeout=0)
         try:
+            # キュー本体を開く前にプロセス所有権を確保する。別のワーカーが回復と合成を並行実行しないため。
             self._owner.execute("BEGIN EXCLUSIVE")
             self._db = sqlite3.connect(path, check_same_thread=False)
             try:
@@ -107,6 +82,8 @@ class Store:
         identity = self._db.execute("PRAGMA application_id").fetchone()[0]
         if identity == APPLICATION_ID and version == SCHEMA_VERSION:
             return
+
+        # 未初期化に見えても利用中の DB にスキーマを書き込まないよう、テーブルの存在まで確認する。
         occupied = self._db.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' LIMIT 1"
         ).fetchone()
@@ -133,6 +110,7 @@ class Store:
                    ELSE 'worker_interrupted' END WHERE state = 'running'""",
                 (timestamp,),
             )
+            # 起動時点で時限を越えた待機分は、供給元変更の失敗として上書きする前に期限切れにする。
             self._expire(db, timestamp)
             db.execute(
                 """UPDATE jobs SET state = 'failed', finished_ms = ?, error = 'profile_changed'
@@ -157,6 +135,7 @@ class Store:
             existing = db.execute(
                 "SELECT * FROM jobs WHERE consumer = ? AND request_key = ?", (consumer, key)
             ).fetchone()
+            # 新規受付の時限や容量を確認する前に同じキーを解決する。終端の再照会で別ジョブを作成しない。
             if existing:
                 if (existing["text"], existing["language"], existing["voice"], existing["speed_milli"]) != (
                     request.text, request.language, request.voice, request.speed_milli
@@ -209,6 +188,7 @@ class Store:
                    WHERE state = 'queued' AND EXISTS (SELECT 1 FROM audio WHERE audio.cache_key = jobs.cache_key)""",
                 (timestamp,),
             )
+            # キャッシュで完了しない候補だけを並べ、呼び出し側に渡す前に同じ取引で実行中へ切り替える。
             row = db.execute(
                 """SELECT * FROM jobs WHERE state = 'queued' ORDER BY priority, deadline_ms, created_ms, rowid LIMIT 1"""
             ).fetchone()
@@ -233,6 +213,7 @@ class Store:
                 "UPDATE jobs SET cancel_requested = 1 WHERE consumer = ? AND job_id = ? AND state = 'running'",
                 (consumer, job_id),
             )
+            # 変更行数ではなく本人の ID の存在を返す。既に終端の可視ジョブでも取消照会は成功する。
             return db.execute(
                 "SELECT 1 FROM jobs WHERE consumer = ? AND job_id = ?", (consumer, job_id)
             ).fetchone() is not None
@@ -249,6 +230,8 @@ class Store:
             ).fetchone()
             if current is None:
                 return
+
+            # ワーカーの成功より取消と時限を先に判定する。遅れて届いた音声をキャッシュに入れない。
             timestamp = now_ms()
             if current["cancel_requested"]:
                 state, error = "cancelled", "cancelled"
@@ -259,6 +242,7 @@ class Store:
                 db.execute("INSERT OR IGNORE INTO audio VALUES (?, ?)", (current["cache_key"], audio))
             else:
                 state = "failed"
+            # 成功音声と終端メタデータを同じ取引で確定し、状態だけ成功した行を読ませない。
             db.execute(
                 """UPDATE jobs SET state = ?, error = ?, finished_ms = ?, adapter_ms = ?, encode_ms = ?,
                    provider_metrics = ? WHERE job_id = ?""",
@@ -267,9 +251,12 @@ class Store:
 
     def status(self, consumer: str, job_id: str) -> dict | None:
         """要求者自身の状態と試行の集計を返す。"""
+        # 照会と同じトランザクションで期限切れを確定し、古い待機状態をクライアントに返さない。
         with self._transaction() as db:
             self._expire(db, now_ms())
-            row = db.execute("SELECT * FROM jobs WHERE consumer = ? AND job_id = ?", (consumer, job_id)).fetchone()
+            row = db.execute(
+                "SELECT * FROM jobs WHERE consumer = ? AND job_id = ?", (consumer, job_id)
+            ).fetchone()
         return job_status_view(dict(row), consumer, job_id) if row else None
 
     def audio(self, consumer: str, job_id: str) -> bytes | None:

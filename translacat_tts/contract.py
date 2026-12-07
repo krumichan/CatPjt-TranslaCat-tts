@@ -89,6 +89,7 @@ class JobRequest:
             priority, max_age = int(buffer_ms >= LOW_BUFFER_MS), MAX_NOVEL_DEADLINE_MS
         else:
             raise RequestError("invalid_mode")
+        # モードで決めた上限にクライアントの時限を収める。不正値には既定値を代入せず受付エラーを返す。
         deadline_ms = body.get("deadline_ms", accepted_ms + max_age)
         if type(deadline_ms) is not int or deadline_ms <= 0:
             raise RequestError("invalid_deadline")
@@ -114,6 +115,7 @@ class WorkWindow:
 
     def remaining(self) -> float:
         """残り秒を返し、停止条件を満たした時点で固定コードを送出する。"""
+        # 明示取消を先に評価し、時限との競合でもワーカーに同じ取消理由を返せるようにする。
         if self.cancelled.is_set():
             raise WorkStopped("cancelled")
         remaining = self.deadline - time.monotonic()
