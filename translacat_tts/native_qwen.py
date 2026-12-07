@@ -22,11 +22,14 @@ class QwenProvider:
 
     def __init__(self, executable: Path, model: Path):
         """検証済みのローカル CUDA 実行ファイルと 0.6B モデルを選択する。"""
+        # 実体のパスとモデルサイズを検証する。不正な構成では子プロセスを起動する前に失敗する。
         self._executable = executable.resolve(strict=True)
         self._model = model.resolve(strict=True)
         config = json.loads((self._model / "config.json").read_text(encoding="utf-8"))
         if config.get("tts_model_size") != "0b6":
             raise ValueError("expected_qwen_0b6")
+
+        # 設定だけを保持し、実際の合成が要求されるまでプロセスもログ読み取りも始めない。
         self._child: subprocess.Popen | None = None
         self._port = 0
         self._reader: threading.Thread | None = None
