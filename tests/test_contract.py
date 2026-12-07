@@ -23,11 +23,12 @@ from unittest.mock import patch
 
 import uvicorn
 
+from translacat_tts.ffmpeg_encoder import Encoder
 from translacat_tts.contract import JobRequest, now_ms
 from translacat_tts.providers import RunpodProvider
 from translacat_tts.service import JOBS, configured_service, create_app
 from translacat_tts.store import Store
-from translacat_tts.worker import Encoder, Worker
+from translacat_tts.worker import Worker
 
 
 TOKENS = {"novel": "mock-novel-isolation-token", "ll": "mock-listening-isolation-token"}

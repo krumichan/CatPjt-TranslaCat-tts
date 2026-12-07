@@ -16,6 +16,13 @@ class Provider(Protocol):
 
 
 
+class AudioEncoder(Protocol):
+    """合成した PCM を要求形式に変換するワーカーの境界。"""
+
+    def encode(self, audio: bytes, output_format: str, speed_milli: int, window: WorkWindow) -> bytes:
+        """作業期限と中断を引き継ぎ、保存可能な形式で一区間を返す。"""
+
+
 class JobStore(Protocol):
     """合成サービス自身が所有する状態・音声・一回分の計測値の保存境界。"""
 
