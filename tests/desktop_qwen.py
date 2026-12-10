@@ -89,6 +89,8 @@ def read_device_memory() -> list[dict]:
             ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
             check=True, capture_output=True, text=True, timeout=3,
         )
+
+        # GPU 名に含まれる区切り文字を保つため、右端のメモリ二列だけを分けて MiB の整数にする。
         devices = [line.rsplit(",", 2) for line in result.stdout.splitlines()]
         return [{"device": name.strip(), "used_mib": int(used), "capacity_mib": int(total)}
                 for name, used, total in devices]

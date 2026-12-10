@@ -14,7 +14,8 @@ import pymysql
 from .contract import FORMATS, MAX_AUDIO_BYTES, ClaimedJob, JobRequest, ProviderMetrics, RequestError
 from .migrate import SCHEMA_VERSION
 from .mysql_config import MysqlConfig, Retention
-from .store import StoreUnavailable, job_status_view
+from .ports import StoreUnavailable
+from .store import job_status_view
 
 
 LEASE_MS = 30_000
@@ -26,6 +27,7 @@ DB_CLOCK = "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)
 class MysqlStore:
     """専用スキーマのリースで一つのワーカーをフェンスし、各 API 更新を直列化する。"""
 
+    # 所有権の取得と回復まで成功した場合だけストアを返す。接続例外は StoreUnavailable に換える。
     def __init__(self, config: MysqlConfig, profile: str, max_pending: int, retention: Retention, key: bytes):
         """マイグレーション済み DB を開き、中断中のジョブを新所有者として回復する。"""
         self.profile = profile
@@ -37,6 +39,8 @@ class MysqlStore:
         self._lost = threading.Event()
         self._stop = threading.Event()
         self._heartbeat = None
+
+        # 接続後の回復に失敗したら、所有権を持たない接続を残さず例外を伝える。
         try:
             self._db = config.connect()
             try:
@@ -70,6 +74,7 @@ class MysqlStore:
                     guard = cursor.fetchone()
                     if not guard or guard["schema_version"] != SCHEMA_VERSION:
                         raise ValueError("unsupported_tts_mysql_schema")
+                    # 所有権の判断には行ロック取得後の DB 時刻を使う。待機前の時刻で失効リースを延長しない。
                     cursor.execute(DB_CLOCK)
                     timestamp = cursor.fetchone()["ms"]
                     if not takeover:
@@ -103,6 +108,7 @@ class MysqlStore:
             cursor.execute("UPDATE tts_queue_guard SET owner_id=%s, lease_ms=%s, key_id=%s WHERE id=1",
                            (self._id, timestamp + LEASE_MS, key_id))
 
+            # 旧ノードの実行分は再送せず終端にする。待機分は先に時限を判定し、残りをプロファイルで確認する。
             purge_ms = self._job_expiry(timestamp)
             cursor.execute(
                 """UPDATE tts_jobs SET state=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'failed' END,
@@ -121,6 +127,7 @@ class MysqlStore:
         """長い供給元要求の最中でもリースを更新し、喪失時はワーカーに停止を通知する。"""
         def maintain():
             """一定周期でガードと TTL を確認し、DB エラーで実行を止める。"""
+            # 最初に期限を整理し、その間隔に達しない回ではリースだけを更新する。
             next_sweep = 0.0
             while not self._stop.is_set():
                 try:
@@ -133,6 +140,8 @@ class MysqlStore:
                 except StoreUnavailable:
                     stop_worker()
                     return
+
+                # 停止通知は待ち時間を中断し、長い保持間隔の間もリースを確認する。
                 self._stop.wait(min(HEARTBEAT_SECONDS, self.retention.sweep_seconds))
 
         self._heartbeat = threading.Thread(target=maintain, name="tts-mysql-lease")
@@ -142,6 +151,8 @@ class MysqlStore:
         """更新スレッドを停止し、自分がまだ所有するリースだけを解放する。"""
         if self._stop.is_set():
             return
+
+        # リース更新スレッドを止めてから所有権を手放し、停止中に更新が割り込まないようにする。
         self._stop.set()
         if self._heartbeat is not None:
             self._heartbeat.join()
@@ -201,6 +212,7 @@ class MysqlStore:
                     )
                 return existing["job_id"], True
 
+            # 新規分だけ合成時限を本文の保管期限で切る。先にキャッシュを調べ、音声があれば待機枠を消費しない。
             input_expiry = accepted_ms + self.retention.input_seconds * 1000
             deadline = min(request.deadline_ms, input_expiry)
             if deadline <= timestamp:
@@ -239,9 +251,11 @@ class MysqlStore:
                    WHERE j.state='queued' AND a.expires_ms>%s""",
                 (timestamp, self._job_expiry(timestamp), timestamp),
             )
+            # キャッシュ命中は供給元を使わず解決できる。新規合成を選ぶのは実行中が存在しない場合だけ。
             cursor.execute("SELECT 1 FROM tts_jobs WHERE state='running' LIMIT 1")
             if cursor.fetchone():
                 return None
+
             cursor.execute(
                 """SELECT job_id, consumer, synthesis_text AS text, language, voice, speed_milli, priority, deadline_ms
                    FROM tts_jobs WHERE state='queued' ORDER BY priority,deadline_ms,created_ms,sequence_no LIMIT 1"""
@@ -249,6 +263,8 @@ class MysqlStore:
             row = cursor.fetchone()
             if row is None:
                 return None
+
+            # ガードを保持したまま実行中を記録し、合成に必要な本文をコミット後にワーカーへ渡す。
             cursor.execute("UPDATE tts_jobs SET state='running', started_ms=%s WHERE job_id=%s",
                            (timestamp, row["job_id"]))
             return ClaimedJob(**row)
@@ -280,6 +296,7 @@ class MysqlStore:
             self._expire_inputs(cursor, timestamp)
             if self._visible(cursor, consumer, job_id, timestamp) is None:
                 return False
+
             self._cancel(cursor, job_id, timestamp)
             return True
 
@@ -296,7 +313,9 @@ class MysqlStore:
             row = self._visible(cursor, consumer, job_id, timestamp)
             if row is None:
                 return False
+
             self._cancel(cursor, job_id, timestamp)
+            # 先に本人の可視ジョブで取消を記録する。共有音声の親と全断片を同じ取引で消し、部分結果を残さない。
             if row["artifact_id"]:
                 self._delete_artifact(cursor, row["artifact_id"])
             return True
@@ -307,6 +326,7 @@ class MysqlStore:
         previous = cursor.fetchone()
         if previous:
             self._delete_artifact(cursor, previous["artifact_id"])
+        # 古い音声を除いた後に新しい ID とサイズを登録し、その ID の下に順序付きの断片を保存する。
         cursor.execute("INSERT INTO tts_audio (artifact_id, cache_key, expires_ms, byte_count) VALUES (%s,%s,%s,%s)",
                        (job_id, cache_key, timestamp + self.retention.audio_seconds * 1000, len(audio)))
         for part, offset in enumerate(range(0, len(audio), AUDIO_PART_BYTES)):
@@ -322,6 +342,8 @@ class MysqlStore:
             row = cursor.fetchone()
             if row is None:
                 return
+
+            # 実行中の行に限り、取消・期限を成功より優先する。遅れた音声を別ジョブへ再利用させない。
             state, artifact_id = "failed", None
             if row["cancel_requested"]:
                 state, error = "cancelled", "cancelled"
@@ -332,6 +354,7 @@ class MysqlStore:
                 state, artifact_id = "succeeded", job_id
             elif audio is not None:
                 error = "invalid_audio_size"
+            # 音声が確定する取引で本文を消去し、終端状態と計測値も揃えて公開する。
             cursor.execute(
                 """UPDATE tts_jobs SET state=%s, error=%s, synthesis_text=NULL, finished_ms=%s, purge_ms=%s,
                    artifact_id=%s, adapter_ms=%s, encode_ms=%s, provider_metrics=%s WHERE job_id=%s""",
@@ -352,11 +375,14 @@ class MysqlStore:
             row = self._visible(cursor, consumer, job_id, timestamp)
             if row is None or row["state"] != "succeeded" or row["artifact_id"] is None:
                 return None
+
+            # 本人の成功行を確認してから保管期限を照合し、断片を結合した総バイト数が一致した場合だけ返す。
             cursor.execute("SELECT byte_count FROM tts_audio WHERE artifact_id=%s AND expires_ms>%s",
                            (row["artifact_id"], timestamp))
             artifact = cursor.fetchone()
             if artifact is None:
                 return None
+
             cursor.execute("SELECT data FROM tts_audio_segments WHERE artifact_id=%s ORDER BY part",
                            (row["artifact_id"],))
             audio = b"".join(part["data"] for part in cursor.fetchall())
@@ -366,6 +392,7 @@ class MysqlStore:
         """期限切れ本文を消去し、音声8件・端末メタデータ512件まで物理削除する。"""
         with self._transaction() as (cursor, _, timestamp):
             self._expire_inputs(cursor, timestamp)
+            # 本文の可視期限処理を先に行い、物理削除は取引内の作業量を制限して分割する。
             cursor.execute("SELECT artifact_id FROM tts_audio WHERE expires_ms<=%s ORDER BY expires_ms LIMIT 8",
                            (timestamp,))
             artifacts = cursor.fetchall()
