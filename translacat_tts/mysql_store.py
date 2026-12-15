@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import threading
 import time
 import uuid
@@ -138,6 +139,11 @@ class MysqlStore:
                         with self._transaction():
                             pass
                 except StoreUnavailable:
+                    stop_worker()
+                    return
+                except Exception:
+                    # 更新処理自体の異常でも所有権を仮定しない。停止と再取得の経路を統一する。
+                    logging.error("TTS lease maintenance failed, stopping the worker")
                     stop_worker()
                     return
 
