@@ -8,6 +8,9 @@ from .contract import FORMATS, ClaimedJob, ProviderError, ProviderMetrics, WorkW
 from .ports import AudioEncoder, JobStore, Provider, StoreUnavailable
 
 
+PLAYBACK_ENCODE_SECONDS = 5
+
+
 class Worker:
     """非プリエンプティブな単一区間ワーカー。"""
 
@@ -91,12 +94,14 @@ class Worker:
     # 音声または失敗と、その時点までの計測を保存する。ストア自体への書き込み失敗は上位に伝える。
     def _run(self, job: ClaimedJob, cancelled: threading.Event) -> None:
         # 永続化した要求期限を越えない範囲で優先度別の実行時間を設定し、以降は単調時計で測る。
+        started_at = time.monotonic()
         seconds = (job.deadline_ms - now_ms()) / 1000
+        request_deadline = started_at + seconds
         if job.priority == 2:
             seconds = min(seconds, self._batch_seconds)
         else:
             seconds = min(seconds, 30)
-        window = WorkWindow(time.monotonic() + seconds, cancelled)
+        window = WorkWindow(started_at + seconds, cancelled)
         metrics = ProviderMetrics()
         audio = error = adapter_ms = encode_ms = None
 
@@ -109,7 +114,14 @@ class Worker:
             finally:
                 adapter_ms = elapsed_ms(started)
 
+            # 合成の期限を過ぎた音声は救済しない。小説再生では正常取得した PCM に限り、
+            # 呼出側の残り時間内で Opus 変換に最低限の時間を確保する。LL とバッチの上限は維持する。
+            window.remaining()
             started = time.monotonic()
+            if job.consumer == "novel" and job.priority in (0, 1):
+                deadline = min(request_deadline, max(window.deadline, started + PLAYBACK_ENCODE_SECONDS))
+                window = WorkWindow(deadline, cancelled)
+
             try:
                 audio = self._encoder.encode(raw, FORMATS[job.consumer], job.speed_milli, window)
             finally:
