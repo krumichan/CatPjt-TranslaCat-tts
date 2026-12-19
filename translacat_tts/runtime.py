@@ -38,7 +38,10 @@ def configured_service():
     else:
         raise ValueError("invalid_tts_storage")
     # 接続とプロファイルを確定してから処理器を構成する。MySQL モードだけがリース更新と内容消去を有効にする。
-    worker = Worker(store, provider, Encoder(config.ffmpeg, config.work_dir, config.wav_rate), config.batch_seconds)
+    worker = Worker(
+        store, provider, Encoder(config.ffmpeg, config.work_dir, config.wav_rate),
+        config.batch_seconds, remote_queue=config.provider_kind == "runpod",
+    )
     try:
         if storage == "mysql":
             app = create_app(config.tokens, config.voices, worker, store.erase_content)

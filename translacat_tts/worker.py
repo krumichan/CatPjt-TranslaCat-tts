@@ -9,17 +9,25 @@ from .ports import AudioEncoder, JobStore, Provider, StoreUnavailable
 
 
 PLAYBACK_ENCODE_SECONDS = 5
+PLAYBACK_DELIVERY_SECONDS = 2
+# 長いクライアント期限でも一件の待機を Novel の準備期限内に制限する。
+PLAYBACK_REQUEST_SECONDS = 90
+INTERACTIVE_SECONDS = 30
 
 
 class Worker:
     """非プリエンプティブな単一区間ワーカー。"""
 
-    def __init__(self, store: JobStore, provider: Provider, encoder: AudioEncoder, batch_seconds: int):
-        """ワーカー、資源、実行中区間の停止シグナルを準備する。"""
+    def __init__(
+        self, store: JobStore, provider: Provider, encoder: AudioEncoder, batch_seconds: int,
+        *, remote_queue: bool = False,
+    ):
+        """外部キューがある場合のみ、小説再生に受付から応答までの待機枠を設ける。"""
         self.store = store
         self.provider = provider
         self._encoder = encoder
         self._batch_seconds = batch_seconds
+        self._remote_queue = remote_queue
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._active_lock = threading.Lock()
@@ -97,10 +105,17 @@ class Worker:
         started_at = time.monotonic()
         seconds = (job.deadline_ms - now_ms()) / 1000
         request_deadline = started_at + seconds
+        playback = job.consumer == "novel" and job.priority in (0, 1)
         if job.priority == 2:
             seconds = min(seconds, self._batch_seconds)
+        elif playback and self._remote_queue:
+            # 待機を含めた残り時間から変換と配信の余裕を引く。短い依頼では従来の実行枠を
+            # 削らず、要求全体の期限を優先する。GPU の実行上限は供給元のポリシーで別に守る。
+            available = min(seconds, PLAYBACK_REQUEST_SECONDS)
+            queue_window = available - PLAYBACK_ENCODE_SECONDS - PLAYBACK_DELIVERY_SECONDS
+            seconds = min(available, max(INTERACTIVE_SECONDS, queue_window))
         else:
-            seconds = min(seconds, 30)
+            seconds = min(seconds, INTERACTIVE_SECONDS)
         window = WorkWindow(started_at + seconds, cancelled)
         metrics = ProviderMetrics()
         audio = error = adapter_ms = encode_ms = None
@@ -118,8 +133,12 @@ class Worker:
             # 呼出側の残り時間内で Opus 変換に最低限の時間を確保する。LL とバッチの上限は維持する。
             window.remaining()
             started = time.monotonic()
-            if job.consumer == "novel" and job.priority in (0, 1):
-                deadline = min(request_deadline, max(window.deadline, started + PLAYBACK_ENCODE_SECONDS))
+            if playback:
+                # 待機で余った時間を変換処理の占有時間に加算しない。
+                deadline = min(
+                    request_deadline,
+                    max(started_at + INTERACTIVE_SECONDS, started + PLAYBACK_ENCODE_SECONDS),
+                )
                 window = WorkWindow(deadline, cancelled)
 
             try:
