@@ -14,6 +14,7 @@ from .contract import MAX_AUDIO_BYTES, ClaimedJob, ProviderError, ProviderMetric
 
 RUNPOD_STATUS_ATTEMPTS = 3
 RUNPOD_STATUS_TIMEOUT_SECONDS = 4.0
+PLAYBACK_EXECUTION_MS = 30_000
 
 
 class _RetryableStatusError(ProviderError):
@@ -86,12 +87,17 @@ class RunpodProvider:
         """非同期実行を一度だけ依頼し、終端または停止まで状態を追跡する。"""
         # local job ID と短い供給元 TTL で、応答紛失時の無制限な実行を防ぐ。
         budget_ms = int(window.remaining() * 1000)
+        # 待機と通信の余裕を GPU 実行枠へ加算しない。LL とバッチは従来の期限を使う。
+        execution_ms = budget_ms
+        if job.consumer == "novel" and job.priority in (0, 1):
+            execution_ms = min(budget_ms, PLAYBACK_EXECUTION_MS)
+
         payload = {
             "input": {
                 "job_id": job.job_id, "text": job.text, "language": job.language,
                 "voice": job.voice, "deadline_ms": now_ms() + budget_ms,
             },
-            "policy": {"executionTimeout": max(5000, budget_ms), "ttl": max(10_000, budget_ms)},
+            "policy": {"executionTimeout": max(5000, execution_ms), "ttl": max(10_000, budget_ms)},
         }
         response = self._request("/run", "POST", min(2.0, window.remaining()), payload)
         # 受理された ID を検証してから照会・取消パスを作る。ID が得られない場合も同じ生成要求を送信し直さない。

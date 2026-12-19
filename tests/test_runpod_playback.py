@@ -1,0 +1,128 @@
+"""小説再生で Runpod の待機、実行、変換と呼出側の期限を区別する。"""
+
+import base64
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from translacat_tts.contract import ClaimedJob
+from translacat_tts.runtime import configured_service
+
+
+class RunpodPlaybackTest(unittest.TestCase):
+    """実際の組み立てで通信・保存・変換を隔離し、単調時計で遅延を再現する。"""
+
+    # 受理は一度だけ行い、待機を含む応答時間と停止時点を指定する。
+    def _play(self, elapsed, *, consumer="novel", priority=0, deadline=89.435, stop=False, queue=0):
+        settings = SimpleNamespace(
+            provider_kind="runpod", revision="test", wav_rate=24000, max_pending=8,
+            ffmpeg="ffmpeg", work_dir=".", batch_seconds=20, tokens={}, voices=set(),
+        )
+        environment = {
+            "TTS_STORAGE": "sqlite", "TTS_DB_PATH": ":memory:",
+            "TTS_RUNPOD_URL": "http://127.0.0.1:1", "TTS_RUNPOD_TOKEN": "test",
+        }
+        clock = [0.0]
+        cancelled = threading.Event()
+        job = ClaimedJob("0" * 32, consumer, "試験", "ja", "test", 1000, priority, round(deadline * 1000))
+        calls = []
+        policies = []
+
+        # 実行待ちと処理中を同じ ID で照会する。取消時もこの ID だけを停止する。
+        def request(path, method, timeout, payload=None):
+            calls.append((method, path))
+            if path == "/run":
+                policies.append(payload["policy"])
+                return {"id": "known", "status": "IN_QUEUE"}
+            if path == "/cancel/known":
+                return {"status": "CANCELLED"}
+            self.assertEqual(path, "/status/known")
+            if clock[0] < queue:
+                clock[0] += min(1.0, queue - clock[0])
+                return {"status": "IN_QUEUE"}
+            clock[0] = elapsed
+            if stop:
+                cancelled.set()
+                return {"status": "IN_PROGRESS"}
+            return {"status": "COMPLETED", "output": {"wav_base64": base64.b64encode(b"wav").decode()}}
+
+        # 既に観測した変換時間を進めて、残り時間があるときだけ保存を許可する。
+        def encode(raw, audio_format, speed, window):
+            clock[0] += 3.486
+            window.remaining()
+            return audio_format.encode()
+
+        with (
+            patch.dict("os.environ", environment),
+            patch("translacat_tts.runtime.read_configuration", return_value=settings),
+            patch("translacat_tts.runtime.Store"),
+            patch("translacat_tts.runtime.create_app"),
+            patch("threading.Thread.start"),
+            configured_service() as (_, worker),
+            patch("time.monotonic", side_effect=lambda: clock[0]),
+            patch("translacat_tts.worker.now_ms", side_effect=lambda: round(clock[0] * 1000)),
+            patch.object(worker.provider, "_request", side_effect=request),
+        ):
+            worker.provider._poll_seconds = 0
+            worker._encoder = Mock(encode=Mock(side_effect=encode))
+            worker._run(job, cancelled)
+
+        # 受付の二重送信と保存結果の上書きを許さない。
+        self.assertEqual(len(policies), 1)
+        worker.store.finish.assert_called_once()
+        return worker.store.finish.call_args.args[1:3], policies[0], calls
+
+    def test_playback_waits_for_response_without_extending_gpu_execution(self):
+        """30秒を超えて到着する正常な応答を、単一の実行で変換する。"""
+        for priority in (0, 1):
+            with self.subTest(priority=priority):
+                result, policy, calls = self._play(30.553, priority=priority)
+
+                self.assertEqual(result, (b"opus", None))
+                self.assertEqual(policy["executionTimeout"], 30_000)
+                self.assertGreater(policy["ttl"], 30_553)
+                self.assertEqual(calls, [("POST", "/run"), ("GET", "/status/known")])
+
+    def test_queue_wait_uses_remaining_playback_budget(self):
+        """30秒の実行枠を保ち、同じジョブの応答を40秒や60秒の後も受け取る。"""
+        for elapsed in (33.001, 52, 65):
+            with self.subTest(elapsed=elapsed):
+                # 残り89.435秒のうち変換と保存に7秒を残し、キューでの待機を再現する。
+                result, policy, calls = self._play(elapsed, queue=elapsed - 5)
+
+                self.assertEqual(result, (b"opus", None))
+                self.assertEqual(policy["executionTimeout"], 30_000)
+                self.assertEqual(policy["ttl"], 82_435)
+                self.assertEqual(calls[0], ("POST", "/run"))
+                self.assertGreater(len(calls), 2)
+                self.assertEqual(set(calls[1:]), {("GET", "/status/known")})
+
+    def test_queue_wait_honours_deadline_and_cancellation(self):
+        """短い依頼期限と一件の最大占有時間を守り、既知の ID を一度だけ取り消す。"""
+        for deadline, ttl_ms in ((60, 53_000), (86_400, 83_000)):
+            with self.subTest(deadline=deadline):
+                result, policy, calls = self._play(85, queue=84, deadline=deadline)
+
+                self.assertEqual(result, (None, "segment_timeout"))
+                self.assertEqual(policy, {"executionTimeout": 30_000, "ttl": ttl_ms})
+                self.assertEqual(calls.count(("POST", "/cancel/known")), 1)
+
+        result, _, calls = self._play(65, queue=60, stop=True)
+        self.assertEqual(result, (None, "cancelled"))
+        self.assertEqual(calls.count(("POST", "/cancel/known")), 1)
+
+    def test_limits_and_cancellation(self):
+        """依頼期限、取消、LL とバッチの実行上限を維持する。"""
+        self.assertEqual(self._play(82.436)[0], (None, "segment_timeout"))
+        self.assertEqual(self._play(30.553, deadline=30)[0], (None, "deadline_exceeded"))
+        # 残り32秒なら実行枠は30秒。応答が枠外の時と、変換中に依頼が失効した時を区別する。
+        self.assertEqual(self._play(30.553, deadline=32)[0], (None, "segment_timeout"))
+        self.assertEqual(self._play(29.9, deadline=32)[0], (None, "deadline_exceeded"))
+        self.assertEqual(self._play(30.553, consumer="ll")[0], (None, "segment_timeout"))
+        self.assertEqual(self._play(20.001, priority=2)[0], (None, "segment_timeout"))
+
+        result, _, calls = self._play(30.553, stop=True)
+        self.assertEqual(result, (None, "cancelled"))
+        self.assertEqual(calls.count(("POST", "/cancel/known")), 1)
+
