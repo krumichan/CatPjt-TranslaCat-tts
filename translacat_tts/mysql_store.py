@@ -12,7 +12,9 @@ from dataclasses import asdict
 
 import pymysql
 
-from .contract import FORMATS, MAX_AUDIO_BYTES, ClaimedJob, JobRequest, ProviderMetrics, RequestError
+from .contract import (
+    FORMATS, MAX_AUDIO_BYTES, MAX_PLAYBACK_ITEMS, ClaimedJob, JobRequest, ProviderMetrics, RequestError,
+)
 from .migrate import SCHEMA_VERSION
 from .mysql_config import MysqlConfig, Retention
 from .ports import StoreUnavailable
@@ -193,69 +195,117 @@ class MysqlStore:
 
     def submit(self, consumer: str, key: str, request: JobRequest, accepted_ms: int) -> tuple[str, bool]:
         """冪等再送を確定するか一件受付し、ID と再送フラグを返す。"""
+        with self._transaction() as (cursor, guard, timestamp):
+            self._expire_inputs(cursor, timestamp)
+            return self._insert(cursor, guard, timestamp, consumer, key, request, accepted_ms)
+
+    def submit_playback_batch(
+        self, commands: list[tuple[str, JobRequest]], accepted_ms: int,
+    ) -> tuple[list[dict], bool]:
+        """検査済みの小説再生を一取引で受付し、新しい未完了の文だけに同じ合成候補を付ける。"""
+        items = []
+        duplicate = True
+        receipt = uuid.uuid4().hex
+        context = self._digest("novel-joined-v1", [command.text for _, command in commands]).hex()
+
+        # すべての文の公開キー・内容・空き枠を同じガード下で確認し、エラー時は全体を戻す。
+        with self._transaction() as (cursor, guard, timestamp):
+            self._expire_inputs(cursor, timestamp)
+            for index, (key, request) in enumerate(commands):
+                job_id, existing = self._insert(
+                    cursor, guard, timestamp, "novel", key, request, accepted_ms, (context, index),
+                )
+                row = self._visible(cursor, "novel", job_id, timestamp)
+                items.append({"key": key, **job_status_view(row, "novel", job_id)})
+                if not existing:
+                    duplicate = False
+                    if row["state"] == "queued":
+                        # 再起動後も同じ受付の連続部分のみ合成する。観測値は完了時に実測で置換する。
+                        planned = {
+                            **asdict(ProviderMetrics()), "requested_group": receipt,
+                            "requested_count": len(commands), "requested_index": index,
+                        }
+                        cursor.execute("UPDATE tts_jobs SET provider_metrics=%s WHERE job_id=%s",
+                                       (json.dumps(planned), job_id))
+
+        return items, duplicate
+
+    # キューガードを保持し、文ごとの公開キー・保存期限・受付順を単独申請と共通にする。
+    def _insert(
+        self, cursor, guard, timestamp: int, consumer: str, key: str, request: JobRequest, accepted_ms: int,
+        group: tuple[str, int] | None = None,
+    ) -> tuple[str, bool]:
         fields = (request.text, request.language, request.voice, request.speed_milli)
+        # 同じ一文でも文脈や位置が違う分割音声は単独合成・別の組から参照しない。
+        if group is not None:
+            fields += ("novel-joined-v1", *group)
         request_key = self._digest("request", consumer, key)
         fingerprint = self._digest("content", consumer, *fields)
         cache_key = self._digest("audio", consumer, self.profile, FORMATS[consumer], *fields)
-        with self._transaction() as (cursor, guard, timestamp):
-            self._expire_inputs(cursor, timestamp)
-            cursor.execute("SELECT job_id, request_fingerprint, state, purge_ms FROM tts_jobs "
-                           "WHERE consumer=%s AND request_key=%s", (consumer, request_key))
-            existing = cursor.fetchone()
-            if existing and existing["purge_ms"] is not None and existing["purge_ms"] <= timestamp:
-                cursor.execute("DELETE FROM tts_jobs WHERE job_id=%s", (existing["job_id"],))
-                existing = None
+        cursor.execute("SELECT job_id, request_fingerprint, state, purge_ms FROM tts_jobs "
+                       "WHERE consumer=%s AND request_key=%s", (consumer, request_key))
+        existing = cursor.fetchone()
+        if existing and existing["purge_ms"] is not None and existing["purge_ms"] <= timestamp:
+            cursor.execute("DELETE FROM tts_jobs WHERE job_id=%s", (existing["job_id"],))
+            existing = None
 
-            # 優先度・時限だけを前倒しでき、入力撤去後も内容変更は衝突として扱う。
-            if existing:
-                if not hmac.compare_digest(existing["request_fingerprint"], fingerprint):
-                    raise RequestError("idempotency_conflict")
-                if existing["state"] == "queued" and request.deadline_ms > timestamp:
-                    cursor.execute(
-                        """UPDATE tts_jobs SET priority=LEAST(priority,%s), deadline_ms=LEAST(deadline_ms,%s)
-                           WHERE job_id=%s""",
-                        (request.priority, request.deadline_ms, existing["job_id"]),
-                    )
-                return existing["job_id"], True
+        # 優先度・時限だけを前倒しでき、入力撤去後も内容変更は衝突として扱う。
+        if existing:
+            if not hmac.compare_digest(existing["request_fingerprint"], fingerprint):
+                raise RequestError("idempotency_conflict")
+            if existing["state"] == "queued" and request.deadline_ms > timestamp:
+                cursor.execute(
+                    """UPDATE tts_jobs SET priority=LEAST(priority,%s), deadline_ms=LEAST(deadline_ms,%s)
+                       WHERE job_id=%s""",
+                    (request.priority, request.deadline_ms, existing["job_id"]),
+                )
+            return existing["job_id"], True
 
-            # 新規分だけ合成時限を本文の保管期限で切る。先にキャッシュを調べ、音声があれば待機枠を消費しない。
-            input_expiry = accepted_ms + self.retention.input_seconds * 1000
-            deadline = min(request.deadline_ms, input_expiry)
-            if deadline <= timestamp:
-                raise RequestError("invalid_deadline")
-            cursor.execute("SELECT artifact_id FROM tts_audio WHERE cache_key=%s AND expires_ms>%s",
-                           (cache_key, timestamp))
-            cached = cursor.fetchone()
-            if not cached:
-                cursor.execute("SELECT COUNT(*) AS pending FROM tts_jobs WHERE state='queued'")
-                if cursor.fetchone()["pending"] >= self.max_pending:
-                    raise RequestError("queue_full")
+        # 新規分だけ合成時限を本文の保管期限で切る。先にキャッシュを調べ、音声があれば待機枠を消費しない。
+        input_expiry = accepted_ms + self.retention.input_seconds * 1000
+        deadline = min(request.deadline_ms, input_expiry)
+        if deadline <= timestamp:
+            raise RequestError("invalid_deadline")
+        cursor.execute("SELECT artifact_id FROM tts_audio WHERE cache_key=%s AND expires_ms>%s",
+                       (cache_key, timestamp))
+        cached = cursor.fetchone()
+        if not cached:
+            cursor.execute("SELECT COUNT(*) AS pending FROM tts_jobs WHERE state='queued'")
+            if cursor.fetchone()["pending"] >= self.max_pending:
+                raise RequestError("queue_full")
 
-            # 受付順はガード内の連番で固定し、接続先の自動採番に依存しない。
-            job_id, sequence = uuid.uuid4().hex, guard["sequence_no"] + 1
-            cursor.execute("UPDATE tts_queue_guard SET sequence_no=%s WHERE id=1", (sequence,))
-            cursor.execute(
-                """INSERT INTO tts_jobs (job_id, consumer, request_key, request_fingerprint, cache_key, profile,
-                   synthesis_text, language, voice, speed_milli, priority, sequence_no, deadline_ms,
-                   input_expiry_ms, state, created_ms, finished_ms, purge_ms, artifact_id, cache_hit)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (job_id, consumer, request_key, fingerprint, cache_key, self.profile, None if cached else request.text,
-                 request.language, request.voice, request.speed_milli, request.priority, sequence, deadline,
-                 input_expiry, "succeeded" if cached else "queued", accepted_ms, timestamp if cached else None,
-                 self._job_expiry(timestamp) if cached else None, cached["artifact_id"] if cached else None, int(bool(cached))),
-            )
-            return job_id, False
+        # 受付順はガード内の連番で固定し、接続先の自動採番に依存しない。
+        job_id, sequence = uuid.uuid4().hex, guard["sequence_no"] + 1
+        guard["sequence_no"] = sequence
+        cursor.execute("UPDATE tts_queue_guard SET sequence_no=%s WHERE id=1", (sequence,))
+        cursor.execute(
+            """INSERT INTO tts_jobs (job_id, consumer, request_key, request_fingerprint, cache_key, profile,
+               synthesis_text, language, voice, speed_milli, priority, sequence_no, deadline_ms,
+               input_expiry_ms, state, created_ms, finished_ms, purge_ms, artifact_id, cache_hit)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (job_id, consumer, request_key, fingerprint, cache_key, self.profile, None if cached else request.text,
+             request.language, request.voice, request.speed_milli, request.priority, sequence, deadline,
+             input_expiry, "succeeded" if cached else "queued", accepted_ms, timestamp if cached else None,
+             self._job_expiry(timestamp) if cached else None, cached["artifact_id"] if cached else None, int(bool(cached))),
+        )
+        return job_id, False
 
     def claim(self) -> ClaimedJob | None:
         """完了した音声を同じ内容に再利用し、残りから一件を優先度順に取得する。"""
-        return self._claim(None)
+        jobs = self._claim((), grouped=False)
+        return jobs[0] if jobs else None
 
     def claim_during_encoding(self, encoding_id: str) -> ClaimedJob | None:
         """変換中の日本語再生が一件だけなら、異なる音声の次の再生を一件取得する。"""
-        return self._claim(encoding_id)
+        jobs = self._claim((encoding_id,), grouped=False)
+        return jobs[0] if jobs else None
 
-    # ガード下で先頭だけを調べる。変換と並行できない待機ジョブを飛び越さない。
-    def _claim(self, encoding_id: str | None) -> ClaimedJob | None:
+    def claim_playback(self, encoding_ids: tuple[str, ...]) -> tuple[ClaimedJob, ...]:
+        """変換中の ID 群を照合し、先頭の一件または同一の受付に属する連続した候補を返す。"""
+        return self._claim(encoding_ids, grouped=True)
+
+    # 一括申請以外は従来と同じ順序で一件だけ取得する。
+    def _claim(self, encoding_ids: tuple[str, ...], *, grouped: bool) -> tuple[ClaimedJob, ...]:
         with self._transaction() as (cursor, _, timestamp):
             self._expire_inputs(cursor, timestamp)
             cursor.execute(
@@ -265,38 +315,57 @@ class MysqlStore:
                    WHERE j.state='queued' AND a.expires_ms>%s""",
                 (timestamp, self._job_expiry(timestamp), timestamp),
             )
-            # 変換中の一件を除き、供給元を占有し得る実行中ジョブがあれば派送しない。
+            # 直前の変換中の行だけは実行中でもよい。キャンセル・期限切れは完了まで待つ。
             cursor.execute(
                 """SELECT job_id, consumer, language, priority, cache_key, cancel_requested, deadline_ms
-                   FROM tts_jobs WHERE state='running' LIMIT 2"""
+                   FROM tts_jobs WHERE state='running' LIMIT %s""", (MAX_PLAYBACK_ITEMS + 1,)
             )
             running = cursor.fetchall()
-            if encoding_id is None:
-                if running:
-                    return None
-            elif (len(running) != 1 or running[0]["job_id"] != encoding_id
-                  or not self._japanese_playback(running[0]) or running[0]["cancel_requested"]
-                  or running[0]["deadline_ms"] <= timestamp):
-                return None
+            if ({row["job_id"] for row in running} != set(encoding_ids)
+                    or any(not self._japanese_playback(row) or row["cancel_requested"]
+                           or row["deadline_ms"] <= timestamp for row in running)):
+                return ()
 
             cursor.execute(
                 """SELECT job_id, consumer, synthesis_text AS text, language, voice, speed_milli,
-                          priority, deadline_ms, cache_key
-                   FROM tts_jobs WHERE state='queued' ORDER BY priority,deadline_ms,created_ms,sequence_no LIMIT 1"""
+                          priority, deadline_ms, cache_key, provider_metrics
+                   FROM tts_jobs WHERE state='queued'
+                   ORDER BY priority,deadline_ms,created_ms,sequence_no LIMIT %s""",
+                (MAX_PLAYBACK_ITEMS if grouped else 1,),
             )
-            row = cursor.fetchone()
-            if row is None:
-                return None
+            rows = cursor.fetchall()
+            if not rows or (running and not self._japanese_playback(rows[0])):
+                return ()
 
-            # 同じ音声の別キーは確定後のキャッシュに合流させ、二重の課金を避ける。
-            cache_key = row.pop("cache_key")
-            if running and (not self._japanese_playback(row) or cache_key == running[0]["cache_key"]):
-                return None
+            # 別の利用者・順番・再生グループを飛び越さない。同一音声の別名は保存確定を待つ。
+            first = json.loads(rows[0]["provider_metrics"] or "{}")
+            receipt = first.get("requested_group")
+            cache_keys = {row["cache_key"] for row in running}
+            selected = []
+            for row in rows:
+                plan = json.loads(row.pop("provider_metrics") or "{}")
+                if selected and (
+                    receipt is None or plan.get("requested_group") != receipt
+                    or plan.get("requested_index") != first["requested_index"] + len(selected)
+                    or not self._japanese_playback(row)
+                ):
+                    break
+                cache_key = row.pop("cache_key")
+                if cache_key in cache_keys:
+                    break
+                cache_keys.add(cache_key)
+                selected.append(ClaimedJob(**row))
 
-            # ガードを保持したまま実行中を記録し、合成に必要な本文をコミット後にワーカーへ渡す。
-            cursor.execute("UPDATE tts_jobs SET state='running', started_ms=%s WHERE job_id=%s",
-                           (timestamp, row["job_id"]))
-            return ClaimedJob(**row)
+            # キャッシュ済み・取消・失効で一部だけを合成する場合、別の文脈で作った音声を
+            # 元の全組のキャッシュに登録しない。冪等な再照会には既存のジョブ ID を使う。
+            partial = receipt is not None and len(selected) != first["requested_count"]
+            for job in selected:
+                if partial:
+                    cursor.execute("UPDATE tts_jobs SET cache_key=%s WHERE job_id=%s",
+                                   (self._digest("playback-fragment-v1", job.job_id), job.job_id))
+                cursor.execute("UPDATE tts_jobs SET state='running', started_ms=%s WHERE job_id=%s",
+                               (timestamp, job.job_id))
+            return tuple(selected)
 
     # 入力言語とモードの検査は変換中と次候補の両方に適用する。
     @staticmethod
