@@ -1,12 +1,10 @@
 """合成元 PCM を所定の WAV または 24 kbps Ogg Opus に変換する。"""
 
-import io
 import subprocess
 import tempfile
-import wave
 from pathlib import Path
 
-from .contract import MAX_AUDIO_BYTES, ProviderError, WorkWindow
+from .contract import MAX_AUDIO_BYTES, ProviderError, WorkWindow, validate_pcm
 
 
 class Encoder:
@@ -20,29 +18,11 @@ class Encoder:
 
     def encode(self, audio: bytes, output_format: str, speed_milli: int, window: WorkWindow) -> bytes:
         """空や不正な WAV を拒否し、途切れのない結果を期限内に返す。"""
-        # デコーダに渡す前に PCM フレーム長と最大生成時間を検証する。
-        try:
-            with wave.open(io.BytesIO(audio), "rb") as pcm:
-                frames, rate = pcm.getnframes(), pcm.getframerate()
-                if (
-                    rate < 8_000
-                    or rate > 96_000
-                    or not 0 < frames <= rate * 35
-                    or not 1 <= pcm.getnchannels() <= 2
-                    or len(pcm.readframes(frames)) != frames * pcm.getnchannels() * pcm.getsampwidth()
-                ):
-                    raise ProviderError("invalid_provider_wav")
-
-                # PCM 形式と速度が要求どおりなら、期限だけ確認して再エンコードを避ける。
-                if (
-                    output_format == "wav"
-                    and speed_milli == 1000
-                    and (rate, pcm.getnchannels(), pcm.getsampwidth()) == (self._wav_rate, 1, 2)
-                ):
-                    window.remaining()
-                    return audio
-        except (wave.Error, EOFError) as error:
-            raise ProviderError("invalid_provider_wav") from error
+        # PCM 形式と速度が要求どおりなら、期限だけ確認して再エンコードを避ける。
+        shape = validate_pcm(audio)
+        if output_format == "wav" and speed_milli == 1000 and shape == (self._wav_rate, 1, 2):
+            window.remaining()
+            return audio
 
         # 一時ファイルを所有するプロセスが停止してから、出力の公開または削除に進む。
         options = (["-c:a", "pcm_s16le", "-ar", str(self._wav_rate)] if output_format == "wav" else

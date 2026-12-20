@@ -110,6 +110,65 @@ class MysqlContractTest(contract.ContractTest):
         self.assertEqual(self.mock.cancels, ["0"])
         self.assertEqual(len(self.mock.calls), 1)
 
+    def test_playback_overlaps_only_encoding_and_another_synthesis(self):
+        """模擬 Runpod と実際の API・FFmpeg を通し、変換中の一件にだけ受付目安を出す。"""
+        self.worker.close()
+        self.store.close()
+        env = {
+            "TTS_LL_TOKEN": contract.TOKENS["ll"], "TTS_NOVEL_TOKEN": contract.TOKENS["novel"],
+            "TTS_PROFILE_REVISION": "pipeline", "TTS_WORK_DIR": str(self.root), "TTS_STORAGE": "mysql",
+            "TTS_PROVIDER": "runpod", "TTS_RUNPOD_URL": f"http://127.0.0.1:{self.mock.server_port}",
+            "TTS_RUNPOD_TOKEN": "isolated-runpod-token", "TTS_VOICES": contract.VOICE,
+        }
+        first_encode = threading.Event()
+        release = threading.Event()
+        with patch.dict(os.environ, env), configured_service() as (app, worker), contract.serving_api(app) as port:
+            original = worker._encoder.encode
+
+            # 通信速度に依存せず合成と変換が重なる瞬間を観測する。
+            def hold(raw, audio_format, speed, window):
+                first_encode.set()
+                while not release.wait(0.01):
+                    window.remaining()
+                return original(raw, audio_format, speed, window)
+
+            # 異なる優先度の後続も一件だけ受け付ける。
+            def offer(key, text, buffer):
+                body = {
+                    "text": text, "voice": contract.VOICE, "language": "ja",
+                    "mode": "playback", "buffer_ms": buffer,
+                }
+                code, _, job = contract.request(port, "POST", JOBS, "novel", body, key)
+                self.assertEqual(code, 202)
+                return f"{JOBS}/{job['job_id']}"
+
+            # 一件目の PCM 到着前は後続を開始せず、変換中も音声本体を公開しない。
+            with patch.object(worker._encoder, "encode", side_effect=hold):
+                first = offer("encoding", "先行する文。", 0)
+                self.assertTrue(first_encode.wait(5))
+                info = contract.request(port, "GET", first, "novel")[2]
+                self.assertEqual((info["state"], info["provider_ready"]), ("running", True))
+                self.assertEqual(contract.request(port, "GET", first + "/audio", "novel")[0], 409)
+                self.assertEqual(contract.request(port, "GET", first, "ll")[0], 404)
+
+                second = offer("following", "hold", 15_000)
+                contract.await_condition(lambda: len(self.mock.calls) == 2)
+                self.assertNotIn("provider_ready", contract.request(port, "GET", second, "novel")[2])
+                self.assertEqual(contract.request(port, "GET", first, "novel")[2]["state"], "running")
+                release.set()
+                self.mock.release.set()
+
+                # 両方の成果物を単一の変換器で順に処理し、形式と発行回数を照合する。
+                for path in (first, second):
+                    contract.await_condition(
+                        lambda: contract.request(port, "GET", path, "novel")[2]["state"] in contract.TERMINAL
+                    )
+                    status = contract.request(port, "GET", path, "novel")[2]
+                    self.assertEqual(status["state"], "succeeded")
+                    self.assertNotIn("provider_ready", status)
+                    self.assertTrue(contract.request(port, "GET", path + "/audio", "novel")[2].startswith(b"OggS"))
+                self.assertEqual(len(self.mock.calls), 2)
+
     def test_mysql_environment_entrypoint(self):
         """runtime 資格情報と loopback Runpod だけで MySQL 構成のアプリを起動できる。"""
         # 共通の app 組み立てから所有権・sweep のライフサイクルを実際に起動する。
@@ -156,6 +215,47 @@ class MysqlStorageTest(unittest.TestCase):
         body = {"text": text, "language": "ja", "voice": contract.VOICE, "mode": "batch"}
         request = JobRequest.parse(body, "novel", timestamp, {contract.VOICE})
         return store.submit("novel", key, request, timestamp)
+
+    def test_overlap_rejects_aliases_and_protects_priority(self):
+        """同じ内容、別言語、バッチと LL が次の合成として割り込めないことを確認する。"""
+        store = self._store()
+        self.addCleanup(store.close)
+
+        # 保持している区間と同じ音声を別キーで要求する。
+        def offer(key, text, *, consumer="novel", language="ja", priority=0):
+            accepted = now_ms()
+            command = JobRequest(text, language, contract.VOICE, 1000, priority, accepted + 30_000)
+            return store.submit(consumer, key, command, accepted)[0]
+
+        first = offer("original", "一行目")
+        self.assertEqual(store.claim().job_id, first)
+        alias = offer("alias", "一行目")
+        self.assertIsNone(store.claim_during_encoding(first))
+        store.finish(first, b"existing", None, ProviderMetrics(), 1, 1)
+        self.assertIsNone(store.claim())
+        self.assertTrue(store.status("novel", alias)["cache_hit"])
+        self.assertEqual(store.audio("novel", alias), b"existing")
+
+        # 先頭が異なる用途なら順序を飛ばさず、取り消した後にだけ次候補へ進む。
+        active = offer("active", "二行目")
+        self.assertEqual(store.claim().job_id, active)
+        for consumer, language, priority in (("ll", "ja", 0), ("novel", "ko", 0), ("novel", "ja", 2)):
+            queued = offer(consumer + language, "別用途", consumer=consumer, language=language, priority=priority)
+            self.assertIsNone(store.claim_during_encoding(active))
+            self.assertTrue(store.cancel(consumer, queued))
+
+        # 古い ID、通常の claim、三件目の同時処理をいずれも拒否する。
+        following = offer("following", "三行目")
+        self.assertIsNone(store.claim_during_encoding(first))
+        self.assertIsNone(store.claim())
+        self.assertEqual(store.claim_during_encoding(active).job_id, following)
+        last = offer("last", "四行目")
+        self.assertIsNone(store.claim_during_encoding(active))
+        self.assertIsNone(store.claim_during_encoding(following))
+        store.finish(following, b"next", None, ProviderMetrics(), 1, 1)
+        store.cancel("novel", active)
+        self.assertIsNone(store.claim_during_encoding(active))
+        self.assertEqual(store.status("novel", last)["state"], "queued")
 
     def test_recovery_and_fencing(self):
         """期限切れ所有者を置換し、中断済みの合成は再実行しない。"""

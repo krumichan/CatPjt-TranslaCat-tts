@@ -248,6 +248,14 @@ class MysqlStore:
 
     def claim(self) -> ClaimedJob | None:
         """完了した音声を同じ内容に再利用し、残りから一件を優先度順に取得する。"""
+        return self._claim(None)
+
+    def claim_during_encoding(self, encoding_id: str) -> ClaimedJob | None:
+        """変換中の日本語再生が一件だけなら、異なる音声の次の再生を一件取得する。"""
+        return self._claim(encoding_id)
+
+    # ガード下で先頭だけを調べる。変換と並行できない待機ジョブを飛び越さない。
+    def _claim(self, encoding_id: str | None) -> ClaimedJob | None:
         with self._transaction() as (cursor, _, timestamp):
             self._expire_inputs(cursor, timestamp)
             cursor.execute(
@@ -257,23 +265,43 @@ class MysqlStore:
                    WHERE j.state='queued' AND a.expires_ms>%s""",
                 (timestamp, self._job_expiry(timestamp), timestamp),
             )
-            # キャッシュ命中は供給元を使わず解決できる。新規合成を選ぶのは実行中が存在しない場合だけ。
-            cursor.execute("SELECT 1 FROM tts_jobs WHERE state='running' LIMIT 1")
-            if cursor.fetchone():
+            # 変換中の一件を除き、供給元を占有し得る実行中ジョブがあれば派送しない。
+            cursor.execute(
+                """SELECT job_id, consumer, language, priority, cache_key, cancel_requested, deadline_ms
+                   FROM tts_jobs WHERE state='running' LIMIT 2"""
+            )
+            running = cursor.fetchall()
+            if encoding_id is None:
+                if running:
+                    return None
+            elif (len(running) != 1 or running[0]["job_id"] != encoding_id
+                  or not self._japanese_playback(running[0]) or running[0]["cancel_requested"]
+                  or running[0]["deadline_ms"] <= timestamp):
                 return None
 
             cursor.execute(
-                """SELECT job_id, consumer, synthesis_text AS text, language, voice, speed_milli, priority, deadline_ms
+                """SELECT job_id, consumer, synthesis_text AS text, language, voice, speed_milli,
+                          priority, deadline_ms, cache_key
                    FROM tts_jobs WHERE state='queued' ORDER BY priority,deadline_ms,created_ms,sequence_no LIMIT 1"""
             )
             row = cursor.fetchone()
             if row is None:
                 return None
 
+            # 同じ音声の別キーは確定後のキャッシュに合流させ、二重の課金を避ける。
+            cache_key = row.pop("cache_key")
+            if running and (not self._japanese_playback(row) or cache_key == running[0]["cache_key"]):
+                return None
+
             # ガードを保持したまま実行中を記録し、合成に必要な本文をコミット後にワーカーへ渡す。
             cursor.execute("UPDATE tts_jobs SET state='running', started_ms=%s WHERE job_id=%s",
                            (timestamp, row["job_id"]))
             return ClaimedJob(**row)
+
+    # 入力言語とモードの検査は変換中と次候補の両方に適用する。
+    @staticmethod
+    def _japanese_playback(row: dict) -> bool:
+        return row["consumer"] == "novel" and row["language"] == "ja" and row["priority"] in (0, 1)
 
     # 状態を変えても、既存の通常の取消と DELETE content は異なる契約として扱う。
     def _cancel(self, cursor, job_id: str, timestamp: int) -> None:

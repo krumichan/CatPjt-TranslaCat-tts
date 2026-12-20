@@ -41,6 +41,7 @@ def configured_service():
     worker = Worker(
         store, provider, Encoder(config.ffmpeg, config.work_dir, config.wav_rate),
         config.batch_seconds, remote_queue=config.provider_kind == "runpod",
+        claim_during_encoding=store.claim_during_encoding if storage == "mysql" else None,
     )
     try:
         if storage == "mysql":
