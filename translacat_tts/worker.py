@@ -134,11 +134,16 @@ class Worker:
             window.remaining()
             started = time.monotonic()
             if playback:
-                # 待機で余った時間を変換処理の占有時間に加算しない。
                 deadline = min(
                     request_deadline,
                     max(started_at + INTERACTIVE_SECONDS, started + PLAYBACK_ENCODE_SECONDS),
                 )
+                if self._remote_queue:
+                    # 取得済みの PCM は同じ変換処理で最後まで使う。待機の残りを変換に回し、
+                    # 配信の余裕を引いても短い要求の従来の変換期限は縮めない。
+                    playback_deadline = min(request_deadline, started_at + PLAYBACK_REQUEST_SECONDS)
+                    deadline = max(deadline, playback_deadline - PLAYBACK_DELIVERY_SECONDS)
+
                 window = WorkWindow(deadline, cancelled)
 
             try:
