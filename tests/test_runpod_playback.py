@@ -14,7 +14,10 @@ class RunpodPlaybackTest(unittest.TestCase):
     """実際の組み立てで通信・保存・変換を隔離し、単調時計で遅延を再現する。"""
 
     # 受理は一度だけ行い、待機を含む応答時間と停止時点を指定する。
-    def _play(self, elapsed, *, consumer="novel", priority=0, deadline=89.435, stop=False, queue=0):
+    def _play(
+        self, elapsed, *, consumer="novel", priority=0, deadline=89.435, stop=False,
+        queue=0, encode_seconds=3.486, cancel_encoding=False,
+    ):
         settings = SimpleNamespace(
             provider_kind="runpod", revision="test", wav_rate=24000, max_pending=8,
             ffmpeg="ffmpeg", work_dir=".", batch_seconds=20, tokens={}, voices=set(),
@@ -49,7 +52,9 @@ class RunpodPlaybackTest(unittest.TestCase):
 
         # 既に観測した変換時間を進めて、残り時間があるときだけ保存を許可する。
         def encode(raw, audio_format, speed, window):
-            clock[0] += 3.486
+            clock[0] += encode_seconds
+            if cancel_encoding:
+                cancelled.set()
             window.remaining()
             return audio_format.encode()
 
@@ -97,6 +102,33 @@ class RunpodPlaybackTest(unittest.TestCase):
                 self.assertEqual(calls[0], ("POST", "/run"))
                 self.assertGreater(len(calls), 2)
                 self.assertEqual(set(calls[1:]), {("GET", "/status/known")})
+
+    def test_encoding_uses_remaining_time_without_resubmitting(self):
+        """合成済み音声を一度で変換する。実測の時間と長い待機の両方を再現する。"""
+        for priority in (0, 1):
+            for elapsed, encoding in ((26.516, 5.262), (65, 8)):
+                with self.subTest(priority=priority, elapsed=elapsed):
+                    result, policy, calls = self._play(
+                        elapsed, priority=priority, encode_seconds=encoding,
+                    )
+
+                    self.assertEqual(result, (b"opus", None))
+                    self.assertEqual(policy, {"executionTimeout": 30_000, "ttl": 82_435})
+                    self.assertEqual(calls, [("POST", "/run"), ("GET", "/status/known")])
+
+    def test_encoding_preserves_delivery_time_and_cancellation(self):
+        """変換中も配信余裕と取消を尊重し、完了した供給元へ再度依頼しない。"""
+        for deadline, elapsed, encoding in ((89.435, 82.4, 5.2), (60, 50, 8.1), (86400, 82, 6.1)):
+            with self.subTest(deadline=deadline):
+                result, _, calls = self._play(elapsed, deadline=deadline, encode_seconds=encoding)
+
+                self.assertEqual(result, (None, "segment_timeout"))
+                self.assertEqual(calls, [("POST", "/run"), ("GET", "/status/known")])
+
+        result, _, calls = self._play(26.516, encode_seconds=6, cancel_encoding=True)
+
+        self.assertEqual(result, (None, "cancelled"))
+        self.assertEqual(calls, [("POST", "/run"), ("GET", "/status/known")])
 
     def test_queue_wait_honours_deadline_and_cancellation(self):
         """短い依頼期限と一件の最大占有時間を守り、既知の ID を一度だけ取り消す。"""
