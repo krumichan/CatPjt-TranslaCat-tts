@@ -4,7 +4,10 @@ import base64
 import binascii
 import json
 import re
-from http.client import HTTPException
+import time
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -26,6 +29,79 @@ class NoRedirect(HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _RunpodHttp:
+    """接続を再利用する範囲を、一つの再生区間の受付と照会に限定する。"""
+
+    def __init__(self, endpoint):
+        self._endpoint = endpoint
+        self._opener = build_opener(ProxyHandler({}), NoRedirect())
+        self._current = ContextVar("runpod_connection", default=None)
+
+    @contextmanager
+    def playback(self):
+        """検査済みの接続先だけを使い、並行する合成ごとに接続を分離する。"""
+        # 本番は標準の証明書・ホスト名検証を有効にし、平文通信は隔離試験に限る。
+        client = HTTPSConnection if self._endpoint.scheme == "https" else HTTPConnection
+        connection = client(self._endpoint.hostname, self._endpoint.port)
+        token = self._current.set(connection)
+        try:
+            yield
+        finally:
+            self._current.reset(token)
+            connection.close()
+
+    @contextmanager
+    def open(self, request: Request, timeout: float):
+        """一回だけ送信する。既存接続の切断時も再試行の可否は呼出元が決める。"""
+        connection = self._current.get()
+        # LL とバッチは従来どおり個別に接続する。
+        if connection is None:
+            with self._opener.open(request, timeout=timeout) as response:
+                yield response
+            return
+
+        # 再送できない POST（受付・取消）は常に新規接続で送る。
+        try:
+            if request.get_method() == "POST":
+                connection.close()
+            connection.timeout = timeout
+            if connection.sock is not None:
+                connection.sock.settimeout(timeout)
+
+            connection.request(
+                request.get_method(), request.selector, request.data, dict(request.header_items()),
+            )
+            with connection.getresponse() as response:
+                if not 200 <= response.status < 300:
+                    raise HTTPError("", response.status, "", {}, None)
+                yield response
+        except (HTTPException, OSError):
+            connection.close()
+            raise
+
+    def read(self, response, limit: int, deadline: float) -> bytes:
+        """上限を越えて読み込まず、応答が途中で途切れた接続は再利用しない。"""
+        connection = self._current.get()
+        if connection is None:
+            return response.read(limit)
+
+        # 少量ずつ届く応答でも、一つの照会の時限を受信ごとに延長しない。
+        data = bytearray()
+        while len(data) < limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            if connection.sock is not None:
+                connection.sock.settimeout(remaining)
+            chunk = response.read1(min(65536, limit - len(data)))
+            if not chunk:
+                if getattr(response, "length", None):
+                    raise HTTPException("incomplete_response")
+                break
+            data.extend(chunk)
+        return bytes(data)
 
 
 class RunpodProvider:
@@ -51,7 +127,7 @@ class RunpodProvider:
         # 検査済みホスト用に構成し、クライアントが環境プロキシやリダイレクトで資格情報を転送しないようにする。
         self._base = base.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        self._http = build_opener(ProxyHandler({}), NoRedirect())
+        self._http = _RunpodHttp(parsed)
         self._poll_seconds = poll_seconds
 
     # レスポンス全体を制限し、供給元の本文や URL をクライアントに返さない。
@@ -61,8 +137,9 @@ class RunpodProvider:
         # Base64 の最大長に応答メタデータの分を加える。JSON に渡す前に一バイト余分に読み、上限超過を識別する。
         max_response = ((MAX_AUDIO_BYTES + 2) // 3) * 4 + 65_536
         try:
+            deadline = time.monotonic() + timeout
             with self._http.open(request, timeout=timeout) as response:
-                body = response.read(max_response + 1)
+                body = self._http.read(response, max_response + 1, deadline)
             if len(body) <= max_response:
                 result = json.loads(body)
                 if isinstance(result, dict):
@@ -85,6 +162,12 @@ class RunpodProvider:
 
     def synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
         """非同期実行を一度だけ依頼し、終端または停止まで状態を追跡する。"""
+        playback = job.consumer == "novel" and job.priority in (0, 1)
+        with self._http.playback() if playback else nullcontext():
+            return self._synthesize(job, window, metrics)
+
+    # 再生用接続の寿命より内側で、受付結果の検査と必要な取消までを完了する。
+    def _synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
         # local job ID と短い供給元 TTL で、応答紛失時の無制限な実行を防ぐ。
         budget_ms = int(window.remaining() * 1000)
         # 待機と通信の余裕を GPU 実行枠へ加算しない。LL とバッチは従来の期限を使う。
