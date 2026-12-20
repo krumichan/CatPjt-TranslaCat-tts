@@ -119,6 +119,8 @@ class WorkWindow:
 
     deadline: float
     cancelled: threading.Event
+    # 原文一括再生の新規受付は、受理済み ID の結果受信より前に締め切る。
+    submission_deadline: float | None = None
 
     def remaining(self) -> float:
         """残り秒を返し、停止条件を満たした時点で固定コードを送出する。"""
