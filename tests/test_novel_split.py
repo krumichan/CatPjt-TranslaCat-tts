@@ -5,7 +5,7 @@ import unittest
 import wave
 
 from translacat_tts.contract import ProviderError
-from translacat_tts.novel_split import split_sentences
+from translacat_tts.novel_split import _envelope, split_sentences
 
 
 class NovelSplitTest(unittest.TestCase):
@@ -94,3 +94,31 @@ class NovelSplitTest(unittest.TestCase):
         for audio in (signal[:-10], b"invalid", self._wave([(3501, 400)])):
             with self.assertRaisesRegex(ProviderError, "invalid_provider_wav"):
                 split_sentences(audio, ["一", "二"])
+
+
+    # 負値の反転が隣の標本へ影響しないことを、全符号付き 16 ビット値で確認する。
+    def test_every_pcm16_value_matches_scalar_absolute_mean(self):
+        samples = [value for i in range(32768) for value in (i, -32768 + i)]
+        samples.extend([-1, -32768, 0, 32767, 1])
+        data = b"".join(value.to_bytes(2, "little", signed=True) for value in samples)
+
+        # 大小の標本レート、非整数の 10 ms、ステレオ、末尾の端数を含める。
+        for stride in (1, 80, 220, 240, 441, 480, 1920):
+            with self.subTest(stride=stride):
+                expected = []
+                for i in range(0, len(samples), stride):
+                    block = samples[i:i + stride]
+                    expected.append(sum(map(abs, block)) / len(block))
+                self.assertEqual(_envelope(data, 2, stride), expected)
+
+    # 最大振幅の符号が切り替わる位置でも標本の重複や脱落を許さない。
+    def test_clipped_stereo_and_short_tail(self):
+        audio = self._wave(
+            [(50, -32768), (20, 0), (50, 32767), (20, 0), (50, -32768)], channels=2,
+        )
+        self.assertEqual(self._cuts(audio, ["赤。", "青。", "白。"]), [0.6, 1.3])
+
+        # 有声区間が不足する場合に推測で空の文を追加しない。
+        short = self._wave([(60, 0), (8, -32768), (60, 0)], channels=2)
+        with self.assertRaisesRegex(ProviderError, "invalid_sentence_alignment"):
+            split_sentences(short, ["赤。", "青。", "白。"])
