@@ -34,7 +34,9 @@ class Encoder:
             target = Path(directory) / ("output.wav" if output_format == "wav" else "output.ogg")
             # 入出力はこの区間専用の一時領域に置く。ソースの書き込みが終わってからエンコーダーに渡す。
             source.write_bytes(audio)
-            command = [self._ffmpeg, "-nostdin", "-v", "error", "-i", str(source), "-map_metadata", "-1",
+            # 同時に二文を変換しても各プロセスが全コア分のフィルターを起動しないようにする。
+            threads = ["-filter_threads", "1"] if output_format == "opus" else []
+            command = [self._ffmpeg, "-nostdin", "-v", "error", *threads, "-i", str(source), "-map_metadata", "-1",
                        "-ac", "1", *speed_filter, *options, str(target)]
             try:
                 # 待機中も作業期限と取り消しを確認する。処理途中で抜けるときは子を停止してから領域を解放する。

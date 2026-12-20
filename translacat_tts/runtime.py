@@ -10,7 +10,7 @@ from .ffmpeg_encoder import Encoder
 from .native_qwen import QwenProvider
 from .providers import RunpodProvider
 from .store import Store
-from .worker import Worker
+from .worker import PlaybackGroups, Worker
 
 
 @contextmanager
@@ -38,10 +38,14 @@ def configured_service():
     else:
         raise ValueError("invalid_tts_storage")
     # 接続とプロファイルを確定してから処理器を構成する。MySQL モードだけがリース更新と内容消去を有効にする。
+    playback = None
+    if storage == "mysql" and config.provider_kind == "runpod":
+        playback = PlaybackGroups(store.submit_playback_batch, store.claim_playback)
     worker = Worker(
         store, provider, Encoder(config.ffmpeg, config.work_dir, config.wav_rate),
         config.batch_seconds, remote_queue=config.provider_kind == "runpod",
         claim_during_encoding=store.claim_during_encoding if storage == "mysql" else None,
+        playback=playback,
     )
     try:
         if storage == "mysql":

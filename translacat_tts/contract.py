@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 
 MAX_TEXT = 160
+MAX_PLAYBACK_ITEMS = 8
+MAX_PLAYBACK_TEXT = 125
 MAX_AUDIO_BYTES = 8 * 1024 * 1024
 LL_DEADLINE_MS = 45_000
 MAX_NOVEL_DEADLINE_MS = 86_400_000
@@ -106,6 +108,9 @@ class ProviderMetrics:
     provider_queue_ms: int | None = None
     provider_execution_ms: int | None = None
     provider_cost_usd_micros: int | None = None
+    # 同じ実行の課金を重複計上しないため、グループの代表行だけに供給元料金を記録する。
+    playback_group_id: str | None = None
+    playback_group_size: int | None = None
 
 
 @dataclass(frozen=True)
