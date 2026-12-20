@@ -9,7 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
-from ..contract import CONTENT_TYPES, JobRequest, RequestError, now_ms
+from ..contract import CONTENT_TYPES, MAX_PLAYBACK_ITEMS, MAX_PLAYBACK_TEXT, JobRequest, RequestError, now_ms
 from ..jobs import SynthesisJobs
 
 
@@ -69,6 +69,36 @@ def json_response(data: dict | None, status: int = 200) -> JSONResponse:
     return JSONResponse(data, status_code=status, headers=RESPONSE_HEADERS)
 
 
+# 利用者は認証済みの小説サービスに固定し、各文の冪等キーを別々に検証する。
+def _playback_items(body: dict, accepted_ms: int, voices: set[str]) -> list[tuple[str, JobRequest]]:
+    if not isinstance(body, dict) or set(body) != {"items"}:
+        raise RequestError("invalid_playback_batch")
+    items = body["items"]
+    if not isinstance(items, list) or not 2 <= len(items) <= MAX_PLAYBACK_ITEMS:
+        raise RequestError("invalid_playback_batch")
+
+    # 通常の一文と同じ検証を通し、声・速度・入力上限を GPU 一回分に制限する。
+    commands = []
+    keys = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise RequestError("invalid_playback_batch")
+        key = item.get("key")
+        if not isinstance(key, str) or not KEY_PATTERN.fullmatch(key) or key in keys:
+            raise RequestError("invalid_idempotency_key")
+        keys.add(key)
+        fields = {name: value for name, value in item.items() if name != "key"}
+        command = JobRequest.parse(fields, "novel", accepted_ms, voices)
+        if command.language != "ja" or command.priority not in (0, 1):
+            raise RequestError("invalid_playback_batch")
+        commands.append((key, command))
+
+    if (len({(cmd.voice, cmd.speed_milli) for _, cmd in commands}) != 1
+            or len("\n".join(cmd.text for _, cmd in commands)) > MAX_PLAYBACK_TEXT):
+        raise RequestError("invalid_playback_batch")
+    return commands
+
+
 def create_router(tokens: dict[str, str], voices: set[str], jobs: SynthesisJobs) -> APIRouter:
     """認証範囲と起動時に登録された音声で操作を制限し、既存 HTTP 契約を公開する。"""
     router = APIRouter()
@@ -102,6 +132,27 @@ def create_router(tokens: dict[str, str], voices: set[str], jobs: SynthesisJobs)
             error = str(failure)
             return json_response({"error": error}, ERROR_STATUS.get(error, 400))
         return json_response(state, 200 if duplicate else 202)
+
+    @router.post(JOBS + "/batch")
+    async def submit_playback_batch(request: Request) -> JSONResponse:
+        """小説の日本語再生を一括受付し、既存の照会・取消・音声取得用 ID を文ごとに返す。"""
+        accepted_ms = now_ms()
+        consumer = _consumer(request, token_bytes)
+        if consumer is None:
+            return json_response({"error": "unauthorized"}, 401)
+        if consumer != "novel":
+            return json_response({"error": "forbidden"}, 403)
+        if not jobs.available() or not jobs.can_group_playback:
+            return json_response({"error": "playback_batch_unavailable"}, 503)
+
+        # 入力全体の検査と一取引内の受付が済むまで部分的な実行を許可しない。
+        try:
+            commands = _playback_items(await _read_body(request), accepted_ms, voices)
+            items, duplicate = await run_in_threadpool(jobs.submit_playback_batch, commands, accepted_ms)
+        except RequestError as failure:
+            error = str(failure)
+            return json_response({"error": error}, ERROR_STATUS.get(error, 400))
+        return json_response({"items": items}, 200 if duplicate else 202)
 
     # 検索と停止に同じ所有者条件を使い、別利用者のジョブを公開しない。
     # 認証済み利用者のジョブを返す。取消と消去を指定した場合は永続状態を更新し、音声は成功かつ取得可能な場合だけ返す。

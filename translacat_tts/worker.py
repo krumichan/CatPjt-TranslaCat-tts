@@ -1,13 +1,18 @@
-"""キューから区間を一件ずつ取得して合成、エンコード、確定を行う。"""
+"""単一 GPU で合成し、受付・中断・音声の確定は区間ごとに管理する。"""
 
 import logging
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 
 from .contract import (
-    FORMATS, ClaimedJob, ProviderError, ProviderMetrics, WorkWindow, elapsed_ms, now_ms, validate_pcm,
+    FORMATS, MAX_PLAYBACK_ITEMS, MAX_PLAYBACK_TEXT, ClaimedJob, JobRequest, ProviderError,
+    ProviderMetrics, WorkWindow, elapsed_ms,
+    now_ms, validate_pcm,
 )
+from .novel_split import split_sentences
 from .ports import AudioEncoder, JobStore, Provider, StoreUnavailable
 
 
@@ -18,6 +23,25 @@ PLAYBACK_REQUEST_SECONDS = 90
 INTERACTIVE_SECONDS = 30
 
 
+@dataclass(frozen=True)
+class PlaybackGroups:
+    """Runpod と MySQL を併用し、一括受付と文ごとの状態管理を両立できる場合だけ注入する。"""
+
+    submit: Callable[[list[tuple[str, JobRequest]], int], tuple[list[dict], bool]]
+    claim: Callable[[tuple[str, ...]], tuple[ClaimedJob, ...]]
+
+
+@dataclass(frozen=True)
+class _Conversion:
+    """照会用の ID と取消用のイベントを各文の変換終了まで維持する。"""
+
+    job: ClaimedJob
+    raw: bytes
+    window: WorkWindow
+    metrics: ProviderMetrics
+    adapter_ms: int
+
+
 class Worker:
     """供給元の同時実行を一件に保ち、日本語小説の変換だけを次の合成と重ねる。"""
 
@@ -25,6 +49,7 @@ class Worker:
         self, store: JobStore, provider: Provider, encoder: AudioEncoder, batch_seconds: int,
         *, remote_queue: bool = False,
         claim_during_encoding: Callable[[str], ClaimedJob | None] | None = None,
+        playback: PlaybackGroups | None = None,
     ):
         """外部キューがある場合のみ、小説再生に受付から応答までの待機枠を設ける。"""
         self.store = store
@@ -35,9 +60,11 @@ class Worker:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._active_lock = threading.Lock()
-        self._active = None
+        self._active: dict[str, threading.Event] = {}
+        self._cancel_group = threading.Event()
+        self.playback = playback if remote_queue and claim_during_encoding else None
         self._claim_during_encoding = claim_during_encoding if remote_queue else None
-        self._encoding: tuple[str, WorkWindow] | None = None
+        self._encoding: dict[str, WorkWindow] = {}
         self._encoding_thread: threading.Thread | None = None
         self.thread = threading.Thread(target=self._loop, name="tts-worker")
 
@@ -48,29 +75,29 @@ class Worker:
     def provider_ready(self, job_id: str) -> bool:
         """有効な PCM を変換中の一件に限り、供給元の処理済みを通知する。"""
         with self._active_lock:
-            return bool(
-                self._encoding and self._encoding[0] == job_id
-                and not self._encoding[1].cancelled.is_set() and not self._stop.is_set()
-                and self._encoding[1].deadline > time.monotonic()
-            )
+            window = self._encoding.get(job_id)
+            return bool(window and not window.cancelled.is_set() and not self._stop.is_set()
+                        and window.deadline > time.monotonic())
 
     def cancel_active(self, job_id: str) -> None:
-        """DB が停止要求を確定した実行中の区間だけに通知する。"""
+        """一文の中止は他の文に波及させず、全件停止時だけ供給元を取り消す。"""
         with self._active_lock:
-            if self._active and self._active[0] == job_id:
-                self._active[1].set()
-            if self._encoding and self._encoding[0] == job_id:
-                self._encoding[1].cancelled.set()
+            if job_id in self._active:
+                self._active[job_id].set()
+                if all(event.is_set() for event in self._active.values()):
+                    self._cancel_group.set()
+            if job_id in self._encoding:
+                self._encoding[job_id].cancelled.set()
 
     def stop(self) -> None:
         """新しい派送を止め、合成と変換の双方に中断を通知する。待機は呼び出し元で行う。"""
-        # 先に新しい取得を禁止し、同じロックで登録された実行中の区間へ中断を通知する。
         self._stop.set()
         with self._active_lock:
-            if self._active:
-                self._active[1].set()
-            if self._encoding:
-                self._encoding[1].cancelled.set()
+            self._cancel_group.set()
+            for signal in self._active.values():
+                signal.set()
+            for window in self._encoding.values():
+                window.cancelled.set()
 
         # 待機中のワーカーも起こし、次の待機周期を待たず終了判定に進ませる。
         self.notify()
@@ -94,45 +121,118 @@ class Worker:
             self.stop()
             self._join_encoder()
 
-    # 停止まで一区間ずつ取得・実行する。実行中識別子の登録と解放は取消 API と同じロックで行う。
+    # 実行中の変換 ID をキューの実行状態と照合し、合成の同時実行は一回に保つ。
+    def _claim(self) -> tuple[ClaimedJob, ...]:
+        if any(window.cancelled.is_set() or window.deadline <= time.monotonic()
+               for window in self._encoding.values()):
+            return ()
+        if self.playback:
+            return self.playback.claim(tuple(self._encoding))
+
+        # 一括非対応の構成では従来の一件用取得を使う。
+        if self._encoding:
+            claim = self._claim_during_encoding
+            job = claim(next(iter(self._encoding))) if claim else None
+        else:
+            job = self.store.claim()
+        return (job,) if job else ()
+
+    # 取得と中断信号の登録を一つの排他区間にし、取消 API と同期する。
     def _dispatch(self) -> None:
         while not self._stop.is_set():
             self._wake.clear()
-
-            # 取得から中断信号の登録までの途中で、取消 API が実行中の区間を見失わないようにする。
             with self._active_lock:
                 if self._stop.is_set():
                     break
+                jobs = self._claim()
+                if jobs:
+                    self._active = {job.job_id: threading.Event() for job in jobs}
+                    self._cancel_group = threading.Event()
 
-                # 変換中は同じ ID を DB 側でも照合し、次の合成を一件だけ許可する。
-                if self._encoding:
-                    job_id, window = self._encoding
-                    claim = self._claim_during_encoding
-                    if claim and not window.cancelled.is_set() and window.deadline > time.monotonic():
-                        job = claim(job_id)
-                    else:
-                        job = None
-                else:
-                    job = self.store.claim()
-                if job is not None:
-                    cancelled = threading.Event()
-                    self._active = (job.job_id, cancelled)
-
-            # 待機と合成はロックの外に置き、合成中も別スレッドから中断を伝えられるようにする。
-            if job is None:
+            # 複数文の供給元を一度だけ呼び出す。単独なら従来の処理をそのまま使う。
+            if not jobs:
                 self._wake.wait(0.2)
                 continue
-
             try:
-                self._run(job, cancelled)
+                if len(jobs) == 1:
+                    self._run(jobs[0], self._active[jobs[0].job_id])
+                else:
+                    self._run_group(jobs)
             finally:
                 with self._active_lock:
-                    self._active = None
-                    encoding = self._encoding is not None
+                    self._active = {}
+                    encoding = bool(self._encoding)
 
-            # 次の受付または変換完了で再開する。キュー照会で状態取得と結果保存の接続を塞がない。
+            # 前段の処理中に既に届いている後続もあるので、通知なしの無期限待機を避ける。
             if encoding:
-                self._wake.wait()
+                self._wake.wait(0.2)
+
+    # 一つの日本語原文を供給元へ送り、実音声から得た境界で文ごとの PCM に分離する。
+    # 境界が不確実でも、別の有料合成を自動で開始しない。
+    def _joined_audio(
+        self, jobs: tuple[ClaimedJob, ...], window: WorkWindow, metrics: ProviderMetrics,
+    ) -> dict[str, bytes]:
+        texts = [job.text for job in jobs]
+        joined = "\n".join(texts)
+        if (not 2 <= len(jobs) <= MAX_PLAYBACK_ITEMS or len(joined) > MAX_PLAYBACK_TEXT
+                or len({(job.voice, job.speed_milli) for job in jobs}) != 1
+                or any(job.language != "ja" or job.consumer != "novel" or job.priority not in (0, 1)
+                       for job in jobs)):
+            raise ProviderError("invalid_playback_group")
+
+        # 既存の Runpod 制限・期限・取消経路を共有し、結果の WAV を公開前に検査する。
+        job = replace(jobs[0], text=joined, deadline_ms=min(item.deadline_ms for item in jobs))
+        raw = self.provider.synthesize(job, window, metrics)
+        window.remaining()
+        validate_pcm(raw)
+        pieces = split_sentences(raw, texts)
+        if len(pieces) != len(jobs):
+            raise ProviderError("invalid_sentence_alignment")
+        return {item.job_id: part for item, part in zip(jobs, pieces)}
+
+    # 複数文の内で最も近い期限を守る。ID 付き PCM を受け取った後の取消は文ごとに扱う。
+    def _run_group(self, jobs: tuple[ClaimedJob, ...]) -> None:
+        started = time.monotonic()
+        deadline = min(job.deadline_ms for job in jobs)
+        seconds = min((deadline - now_ms()) / 1000, PLAYBACK_REQUEST_SECONDS)
+        available = seconds - PLAYBACK_ENCODE_SECONDS - PLAYBACK_DELIVERY_SECONDS
+        budget = min(seconds, max(INTERACTIVE_SECONDS, available))
+        window = WorkWindow(started + budget, self._cancel_group)
+        metrics = ProviderMetrics(playback_group_id=jobs[0].job_id, playback_group_size=len(jobs))
+        adapter_ms = None
+
+        # 一回の供給元料金を代表行にのみ記録し、後続の文は同じ観測時間と実行 ID を保持する。
+        def observation(job: ClaimedJob) -> ProviderMetrics:
+            """共有実行のコストを合算しても二重計上しないようにする。"""
+            return metrics if job is jobs[0] else replace(metrics, provider_cost_usd_micros=0)
+
+        try:
+            window.remaining()
+            try:
+                audio = self._joined_audio(jobs, window, metrics)
+            finally:
+                adapter_ms = elapsed_ms(started)
+            window.remaining()
+            for job in jobs:
+                validate_pcm(audio[job.job_id])
+
+            # 変換スロットを再利用する前に、直前の変換・保存が終了したことを確認する。
+            self._join_encoder()
+            window.remaining()
+            encode_deadline = started + min(seconds, max(
+                INTERACTIVE_SECONDS, seconds - PLAYBACK_DELIVERY_SECONDS,
+                time.monotonic() - started + PLAYBACK_ENCODE_SECONDS,
+            ))
+            items = [
+                _Conversion(job, audio[job.job_id], WorkWindow(encode_deadline, self._active[job.job_id]),
+                            observation(job), adapter_ms)
+                for job in jobs
+            ]
+            self._start_encoder(items)
+        except Exception as failure:
+            for job in jobs:
+                self.store.finish(job.job_id, None, self._error(job, failure),
+                                  observation(job), adapter_ms, None)
 
     # 取得済み一区間とその中断信号を受け、合成・形式変換を完了させる。
     # 音声または失敗と、その時点までの計測を保存する。ストア自体への書き込み失敗は上位に伝える。
@@ -188,7 +288,7 @@ class Worker:
                 validate_pcm(raw)
                 self._join_encoder()
                 window.remaining()
-                self._start_encoder(job, raw, window, metrics, adapter_ms)
+                self._start_encoder([_Conversion(job, raw, window, metrics, adapter_ms)])
                 return
         except Exception as failure:
             error = self._error(job, failure)
@@ -225,8 +325,7 @@ class Worker:
 
             # 失敗状態を永続化する前に、後続の派送を許す通知を取り下げる。
             with self._active_lock:
-                if self._encoding and self._encoding[0] == job.job_id:
-                    self._encoding = None
+                self._encoding.pop(job.job_id, None)
         encode_ms = elapsed_ms(started)
         self.store.finish(job.job_id, audio, error, metrics, adapter_ms, encode_ms)
 
@@ -236,30 +335,41 @@ class Worker:
             self._encoding_thread.join()
             self._encoding_thread = None
 
-    # 変換開始前に取消対象を登録し、保存中も同じ ID を維持する。
-    def _start_encoder(
-        self, job: ClaimedJob, raw: bytes, window: WorkWindow, metrics: ProviderMetrics, adapter_ms: int,
-    ) -> None:
-        def convert() -> None:
-            """ストア障害で次の派送を止め、終了時は必ず親を起こす。"""
-            try:
-                self._encode(job, raw, window, metrics, adapter_ms)
-            except Exception:
-                logging.error("TTS worker stopped because encoding persistence failed")
-                self.stop()
-            finally:
-                with self._active_lock:
-                    self._encoding = None
-                self.notify()
+    # 各文の PCM を独立して変換・確定し、完了した文から照会できるようにする。
+    def _convert(self, item: _Conversion) -> None:
+        try:
+            self._encode(item.job, item.raw, item.window, item.metrics, item.adapter_ms)
+        except Exception:
+            # 永続化できない場合は未確定の音声を再送せず、次の派送を止める。
+            logging.error("TTS worker stopped because encoding persistence failed")
+            self.stop()
+        finally:
+            with self._active_lock:
+                self._encoding.pop(item.job.job_id, None)
+            self.notify()
 
-        # 起動に失敗したスレッドは join の対象に残さない。
+    # 起動前に全件の取消対象を登録し、一組の変換と次の GPU 一回だけを重ねる。
+    def _start_encoder(self, items: list[_Conversion]) -> None:
+        def convert() -> None:
+            """GPU へのアクセスは行わず、複数文だけ最大二件の CPU 変換を許す。"""
+            try:
+                if len(items) == 1:
+                    self._convert(items[0])
+                else:
+                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="tts-opus") as pool:
+                        list(pool.map(self._convert, items))
+            except Exception:
+                logging.error("TTS encoding pool unavailable")
+                self.stop()
+
         thread = threading.Thread(target=convert, name="tts-novel-encode")
         with self._active_lock:
-            window.remaining()
-            self._encoding = (job.job_id, window)
+            if len(items) == 1:
+                items[0].window.remaining()
+            self._encoding = {item.job.job_id: item.window for item in items}
             try:
                 thread.start()
                 self._encoding_thread = thread
             except Exception:
-                self._encoding = None
+                self._encoding = {}
                 raise

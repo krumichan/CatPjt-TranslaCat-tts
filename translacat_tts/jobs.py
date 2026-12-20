@@ -31,6 +31,21 @@ class SynthesisJobs:
         self._worker.notify()
         return store.status(consumer, job_id), duplicate
 
+    @property
+    def can_group_playback(self) -> bool:
+        return self._worker.playback is not None
+
+    def submit_playback_batch(
+        self, commands: list[tuple[str, JobRequest]], accepted_ms: int,
+    ) -> tuple[list[dict], bool]:
+        """一括受付の確定後だけ派送を起こし、要求順にキーと文ごとの状態を返す。"""
+        playback = self._worker.playback
+        if playback is None:
+            raise RuntimeError("playback_batch_unavailable")
+        items, duplicate = playback.submit(commands, accepted_ms)
+        self._worker.notify()
+        return items, duplicate
+
     def cancel(self, consumer: str, job_id: str) -> None:
         """本人の取消しが確定した場合だけ実行中の試行へ停止を伝える。"""
         if self._worker.store.cancel(consumer, job_id):
