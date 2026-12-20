@@ -46,7 +46,13 @@ class SynthesisJobs:
 
     def status(self, consumer: str, job_id: str) -> dict | None:
         """本人から見える現在状態を返し、範囲外のジョブは公開しない。"""
-        return self._worker.store.status(consumer, job_id)
+        state = self._worker.store.status(consumer, job_id)
+
+        # 確定前の音声は配信しない。本人の実行中ジョブに限り次の一区間の受付目安を伝える。
+        if (state and consumer == "novel" and state["state"] == "running"
+                and not state["cancel_requested"] and self._worker.provider_ready(job_id)):
+            state["provider_ready"] = True
+        return state
 
     def audio(self, consumer: str, job_id: str) -> bytes | None:
         """本人の確定済み音声だけをストアから取得する。"""

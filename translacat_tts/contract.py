@@ -1,7 +1,9 @@
 """合成要求、音声形式、プロバイダー間で共有する型。"""
 
+import io
 import threading
 import time
+import wave
 from dataclasses import dataclass
 
 
@@ -122,6 +124,26 @@ class WorkWindow:
         if remaining <= 0:
             raise WorkStopped("deadline_exceeded")
         return remaining
+
+
+def validate_pcm(audio: bytes) -> tuple[int, int, int]:
+    """後続合成と形式変換に先立ち、PCM のレート・チャンネル・標本幅を検査して返す。"""
+    # デコーダに渡す前に PCM フレーム長と最大生成時間を検証する。
+    try:
+        with wave.open(io.BytesIO(audio), "rb") as pcm:
+            frames, rate = pcm.getnframes(), pcm.getframerate()
+            if (
+                rate < 8_000
+                or rate > 96_000
+                or not 0 < frames <= rate * 35
+                or not 1 <= pcm.getnchannels() <= 2
+                or len(pcm.readframes(frames)) != frames * pcm.getnchannels() * pcm.getsampwidth()
+            ):
+                raise ProviderError("invalid_provider_wav")
+
+            return rate, pcm.getnchannels(), pcm.getsampwidth()
+    except (wave.Error, EOFError) as error:
+        raise ProviderError("invalid_provider_wav") from error
 
 
 def now_ms() -> int:
