@@ -248,6 +248,7 @@ class RunpodProvider:
             "provider_queue_ms": response.get("delayTime"),
             "provider_execution_ms": response.get("executionTime"),
             "cold_start_ms": output.get("cold_start_ms"),
+            "engine_ms": output.get("engine_ms"),
             "provider_cost_usd_micros": output.get("provider_cost_usd_micros"),
         }
 

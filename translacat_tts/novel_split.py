@@ -32,10 +32,31 @@ def _reading_weight(text: str) -> float:
     return max(2.0, units + 0.7)
 
 
+# 16 ビット PCM は標本ごとの Python 整数を作らず、10 ms 単位で絶対値の総和を求める。
+def _pcm16_envelope(data: bytes, stride: int) -> list[float]:
+    size = stride * 2
+    low_bits = int.from_bytes(b"\x01\x00" * stride, "little")
+    result = []
+    for start in range(0, len(data), size):
+        block = data[start:start + size]
+        packed = int.from_bytes(block, "little")
+
+        # 16 ビットごとの符号を最下位へ写す。負の標本だけ全ビットを反転し、絶対値から 1 を引いた値にする。
+        signs = (packed >> 15) & low_bits
+        magnitudes = (packed ^ (signs * 0xFFFF)).to_bytes(len(block), "little")
+
+        # 下位・上位バイトの和に負数の個数を戻す。-32768 や末尾の短い区間も丸めない。
+        total = sum(magnitudes[::2]) + 256 * sum(magnitudes[1::2]) + signs.bit_count()
+        result.append(total / (len(block) // 2))
+    return result
+
+
 # 約 10 ms ごとの平均絶対振幅を左右チャンネル込みで求める。PCM 自体は加工しない。
 def _envelope(data: bytes, width: int, stride: int) -> list[float]:
-    if width in (2, 4) and sys.byteorder == "little":
-        samples = memoryview(data).cast("h" if width == 2 else "i")
+    if width == 2:
+        return _pcm16_envelope(data, stride)
+    if width == 4 and sys.byteorder == "little":
+        samples = memoryview(data).cast("i")
         return [
             sum(map(abs, samples[i:i + stride])) / min(stride, len(samples) - i)
             for i in range(0, len(samples), stride)
@@ -106,25 +127,35 @@ def _align(levels: list[float], texts: list[str]) -> list[int]:
         expected = weight * scale
         target += expected
         spread = 16 + min(target - start, end - target) * 0.10
+
+        # 同じ文で変わらない条件は一度だけ求める。候補と同点時の順序は入れ替えない。
+        max_distance = min(400, 3 * spread)
+        min_duration = max(8, expected * 0.25)
+        max_duration = expected * 3 + 22
+        duration_scale = 12 + 0.25 * expected
         choices = [(end, 0.0)] if index == len(texts) - 1 else options
         next_paths = {}
         for cut, penalty in choices:
-            if abs(cut - target) > min(400, 3 * spread) or not start < cut <= end:
+            if abs(cut - target) > max_distance or not start < cut <= end:
                 continue
             best = float("inf")
+            best_path = None
             for previous, (cost, path) in paths.items():
                 duration = cut - previous
-                if duration < max(8, expected * 0.25) or duration > expected * 3 + 22:
+                if duration < min_duration or duration > max_duration:
                     continue
                 if active[cut] - active[previous] < 3:
                     continue
-                score = cost + ((duration - expected) / (12 + 0.25 * expected)) ** 2
+                score = cost + ((duration - expected) / duration_scale) ** 2
                 if score < best:
-                    best = score
-                    next_paths[cut] = (
-                        score + penalty + ((cut - target) / spread) ** 2,
-                        path + [cut],
-                    )
+                    best, best_path = score, path
+
+            # 改善のたびに経路を複製せず、選ばれた一経路だけを次の文へ渡す。
+            if best_path is not None:
+                next_paths[cut] = (
+                    best + penalty + ((cut - target) / spread) ** 2,
+                    best_path + [cut],
+                )
         if not next_paths:
             raise ProviderError("invalid_sentence_alignment")
         paths = next_paths

@@ -111,6 +111,16 @@ class ProviderMetrics:
     # 同じ実行の課金を重複計上しないため、グループの代表行だけに供給元料金を記録する。
     playback_group_id: str | None = None
     playback_group_size: int | None = None
+    engine_ms: int | None = None
+
+
+@dataclass
+class PlaybackMetrics(ProviderMetrics):
+    """一括再生だけの内訳。既存の JSON にミリ秒で記録する。"""
+
+    split_ms: int | None = None
+    encode_wait_ms: int | None = None
+    store_wait_ms: int | None = None
 
 
 @dataclass(frozen=True)

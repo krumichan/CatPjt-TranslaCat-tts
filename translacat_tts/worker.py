@@ -4,12 +4,12 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 
 from .contract import (
     FORMATS, MAX_PLAYBACK_ITEMS, MAX_PLAYBACK_TEXT, ClaimedJob, JobRequest, ProviderError,
-    ProviderMetrics, WorkWindow, elapsed_ms,
+    PlaybackMetrics, ProviderMetrics, WorkWindow, elapsed_ms,
     now_ms, validate_pcm,
 )
 from .novel_split import split_sentences
@@ -40,6 +40,17 @@ class _Conversion:
     window: WorkWindow
     metrics: ProviderMetrics
     adapter_ms: int
+    received: float | None = None
+
+
+@dataclass(frozen=True)
+class _Encoded:
+    """変換を終えた単一の音声。公開前に取消と保存の順序を再検査する。"""
+
+    audio: bytes | None
+    error: str | None
+    duration_ms: int
+    completed: float
 
 
 class Worker:
@@ -170,7 +181,7 @@ class Worker:
     # 一つの日本語原文を供給元へ送り、実音声から得た境界で文ごとの PCM に分離する。
     # 境界が不確実でも、別の有料合成を自動で開始しない。
     def _joined_audio(
-        self, jobs: tuple[ClaimedJob, ...], window: WorkWindow, metrics: ProviderMetrics,
+        self, jobs: tuple[ClaimedJob, ...], window: WorkWindow, metrics: PlaybackMetrics,
     ) -> dict[str, bytes]:
         texts = [job.text for job in jobs]
         joined = "\n".join(texts)
@@ -184,8 +195,13 @@ class Worker:
         job = replace(jobs[0], text=joined, deadline_ms=min(item.deadline_ms for item in jobs))
         raw = self.provider.synthesize(job, window, metrics)
         window.remaining()
-        validate_pcm(raw)
-        pieces = split_sentences(raw, texts)
+        # PCM の検証・分割時間は adapter_ms の内数。
+        split_started = time.monotonic()
+        try:
+            validate_pcm(raw)
+            pieces = split_sentences(raw, texts)
+        finally:
+            metrics.split_ms = elapsed_ms(split_started)
         if len(pieces) != len(jobs):
             raise ProviderError("invalid_sentence_alignment")
         return {item.job_id: part for item, part in zip(jobs, pieces)}
@@ -205,7 +221,7 @@ class Worker:
             self._cancel_group,
             submission_deadline=started + budget,
         )
-        metrics = ProviderMetrics(playback_group_id=jobs[0].job_id, playback_group_size=len(jobs))
+        metrics = PlaybackMetrics(playback_group_id=jobs[0].job_id, playback_group_size=len(jobs))
         adapter_ms = None
 
         # 一回の供給元料金を代表行にのみ記録し、後続の文は同じ観測時間と実行 ID を保持する。
@@ -217,6 +233,7 @@ class Worker:
             window.remaining()
             try:
                 audio = self._joined_audio(jobs, window, metrics)
+                received = time.monotonic()
             finally:
                 adapter_ms = elapsed_ms(started)
             window.remaining()
@@ -228,7 +245,7 @@ class Worker:
             window.remaining()
             items = [
                 _Conversion(job, audio[job.job_id], WorkWindow(window.deadline, self._active[job.job_id]),
-                            observation(job), adapter_ms)
+                            observation(job), adapter_ms, received)
                 for job in jobs
             ]
             self._start_encoder(items)
@@ -316,11 +333,19 @@ class Worker:
     def _encode(
         self, job: ClaimedJob, raw: bytes, window: WorkWindow, metrics: ProviderMetrics, adapter_ms: int,
     ) -> None:
+        item = _Conversion(job, raw, window, metrics, adapter_ms)
+        self._persist(item, self._transcode(item))
+
+    # 変換枠に MySQL の待ちを含めない。失敗した文だけを後続派送の対象から外す。
+    def _transcode(self, item: _Conversion) -> _Encoded:
+        job, window = item.job, item.window
+        if isinstance(item.metrics, PlaybackMetrics) and item.received is not None:
+            item.metrics.encode_wait_ms = elapsed_ms(item.received)
         audio = error = None
         started = time.monotonic()
         try:
             window.remaining()
-            result = self._encoder.encode(raw, FORMATS[job.consumer], job.speed_milli, window)
+            result = self._encoder.encode(item.raw, FORMATS[job.consumer], job.speed_milli, window)
             window.remaining()
             audio = result
         except Exception as failure:
@@ -329,8 +354,19 @@ class Worker:
             # 失敗状態を永続化する前に、後続の派送を許す通知を取り下げる。
             with self._active_lock:
                 self._encoding.pop(job.job_id, None)
-        encode_ms = elapsed_ms(started)
-        self.store.finish(job.job_id, audio, error, metrics, adapter_ms, encode_ms)
+        return _Encoded(audio, error, elapsed_ms(started), time.monotonic())
+
+    # 変換済みでも保存待ちの間に取り消された音声や期限切れの音声は渡さない。
+    def _persist(self, item: _Conversion, result: _Encoded) -> None:
+        audio, error = result.audio, result.error
+        if isinstance(item.metrics, PlaybackMetrics):
+            item.metrics.store_wait_ms = elapsed_ms(result.completed)
+            if error is None:
+                try:
+                    item.window.remaining()
+                except ProviderError as failure:
+                    audio, error = None, self._error(item.job, failure)
+        self.store.finish(item.job.job_id, audio, error, item.metrics, item.adapter_ms, result.duration_ms)
 
     # 親スレッドだけが変換スロットを再利用する。回収中に取消ロックを保持しない。
     def _join_encoder(self) -> None:
@@ -339,9 +375,9 @@ class Worker:
             self._encoding_thread = None
 
     # 各文の PCM を独立して変換・確定し、完了した文から照会できるようにする。
-    def _convert(self, item: _Conversion) -> None:
+    def _convert(self, item: _Conversion, result: _Encoded | None = None) -> None:
         try:
-            self._encode(item.job, item.raw, item.window, item.metrics, item.adapter_ms)
+            self._persist(item, result if result is not None else self._transcode(item))
         except Exception:
             # 永続化できない場合は未確定の音声を再送せず、次の派送を止める。
             logging.error("TTS worker stopped because encoding persistence failed")
@@ -360,7 +396,10 @@ class Worker:
                     self._convert(items[0])
                 else:
                     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="tts-opus") as pool:
-                        list(pool.map(self._convert, items))
+                        # 最大八文だけを保持する。一文の保存待ちでも二枠は後続の変換を進める。
+                        pending = {pool.submit(self._transcode, item): item for item in items}
+                        for future in as_completed(pending):
+                            self._convert(pending[future], future.result())
             except Exception:
                 logging.error("TTS encoding pool unavailable")
                 self.stop()

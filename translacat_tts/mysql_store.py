@@ -13,7 +13,8 @@ from dataclasses import asdict
 import pymysql
 
 from .contract import (
-    FORMATS, MAX_AUDIO_BYTES, MAX_PLAYBACK_ITEMS, ClaimedJob, JobRequest, ProviderMetrics, RequestError,
+    FORMATS, MAX_AUDIO_BYTES, MAX_PLAYBACK_ITEMS, ClaimedJob, JobRequest, PlaybackMetrics,
+    ProviderMetrics, RequestError, elapsed_ms,
 )
 from .migrate import SCHEMA_VERSION
 from .mysql_config import MysqlConfig, Retention
@@ -211,6 +212,11 @@ class MysqlStore:
         # すべての文の公開キー・内容・空き枠を同じガード下で確認し、エラー時は全体を戻す。
         with self._transaction() as (cursor, guard, timestamp):
             self._expire_inputs(cursor, timestamp)
+            queued = self._queue_new_group(cursor, guard, commands, accepted_ms, timestamp, receipt, context)
+            if queued is not None:
+                return queued, False
+
+            # 冪等な再送、キャッシュの再利用、部分的な受付の判定は文単位に維持する。
             for index, (key, request) in enumerate(commands):
                 job_id, existing = self._insert(
                     cursor, guard, timestamp, "novel", key, request, accepted_ms, (context, index),
@@ -230,11 +236,10 @@ class MysqlStore:
 
         return items, duplicate
 
-    # キューガードを保持し、文ごとの公開キー・保存期限・受付順を単独申請と共通にする。
-    def _insert(
-        self, cursor, guard, timestamp: int, consumer: str, key: str, request: JobRequest, accepted_ms: int,
-        group: tuple[str, int] | None = None,
-    ) -> tuple[str, bool]:
+    # 新規グループと従来の再受付で、全く同じ要求・内容・音声の識別子を使う。
+    def _keys(
+        self, consumer: str, key: str, request: JobRequest, group: tuple[str, int] | None,
+    ) -> tuple[bytes, bytes, bytes]:
         fields = (request.text, request.language, request.voice, request.speed_milli)
         # 同じ一文でも文脈や位置が違う分割音声は単独合成・別の組から参照しない。
         if group is not None:
@@ -242,6 +247,82 @@ class MysqlStore:
         request_key = self._digest("request", consumer, key)
         fingerprint = self._digest("content", consumer, *fields)
         cache_key = self._digest("audio", consumer, self.profile, FORMATS[consumer], *fields)
+        return request_key, fingerprint, cache_key
+
+    # ガード下で全員が新規かつ未生成の場合だけ、連番をまとめて確保する。
+    # 一件でも既存なら期限・別名・優先度・冪等性を扱う従来の処理へ書込み前に戻す。
+    def _queue_new_group(
+        self, cursor, guard, commands, accepted_ms: int, timestamp: int, receipt: str, context: str,
+    ) -> list[dict] | None:
+        count = len(commands)
+        if not 2 <= count <= MAX_PLAYBACK_ITEMS:
+            return None
+        keys = [
+            self._keys("novel", key, request, (context, index))
+            for index, (key, request) in enumerate(commands)
+        ]
+        request_keys, _, cache_keys = zip(*keys)
+        if len(set(request_keys)) != count:
+            return None
+        cursor.execute(
+            "SELECT 1 FROM tts_jobs WHERE consumer='novel' AND request_key IN %s LIMIT 1",
+            (request_keys,),
+        )
+        if cursor.fetchone():
+            return None
+        cursor.execute(
+            "SELECT 1 FROM tts_audio WHERE cache_key IN %s AND expires_ms>%s LIMIT 1",
+            (cache_keys, timestamp),
+        )
+        if cursor.fetchone():
+            return None
+
+        # 入力の保持期間と上限は同じ DB 時刻で判定し、部分的な受付を行わない。
+        expiry = accepted_ms + self.retention.input_seconds * 1000
+        deadlines = [min(request.deadline_ms, expiry) for _, request in commands]
+        if min(deadlines) <= timestamp:
+            raise RequestError("invalid_deadline")
+        cursor.execute("SELECT COUNT(*) AS pending FROM tts_jobs WHERE state='queued'")
+        if cursor.fetchone()["pending"] + count > self.max_pending:
+            raise RequestError("queue_full")
+
+        # 一つの INSERT にまとめる。保存後も受付時刻と応答順を変えず、内部のグループ ID は返さない。
+        values = []
+        items = []
+        for index, (key, request) in enumerate(commands):
+            job_id = uuid.uuid4().hex
+            plan = {
+                **asdict(ProviderMetrics()), "requested_group": receipt,
+                "requested_count": count, "requested_index": index,
+            }
+            values.append((
+                job_id, "novel", *keys[index], self.profile, request.text, request.language, request.voice,
+                request.speed_milli, request.priority, guard["sequence_no"] + index + 1, deadlines[index],
+                expiry, "queued", accepted_ms, json.dumps(plan),
+            ))
+            row = {
+                "state": "queued", "profile": self.profile, "deadline_ms": deadlines[index],
+                "created_ms": accepted_ms, "started_ms": None, "finished_ms": None, "error": None,
+                "cancel_requested": False, "cache_hit": False, "adapter_ms": None, "encode_ms": None,
+                "provider_metrics": None,
+            }
+            items.append({"key": key, **job_status_view(row, "novel", job_id)})
+        cursor.execute("UPDATE tts_queue_guard SET sequence_no=%s WHERE id=1", (guard["sequence_no"] + count,))
+        cursor.executemany(
+            """INSERT INTO tts_jobs (job_id, consumer, request_key, request_fingerprint, cache_key, profile,
+               synthesis_text, language, voice, speed_milli, priority, sequence_no, deadline_ms,
+               input_expiry_ms, state, created_ms, provider_metrics)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            values,
+        )
+        return items
+
+    # キューガードを保持し、文ごとの公開キー・保存期限・受付順を単独申請と共通にする。
+    def _insert(
+        self, cursor, guard, timestamp: int, consumer: str, key: str, request: JobRequest, accepted_ms: int,
+        group: tuple[str, int] | None = None,
+    ) -> tuple[str, bool]:
+        request_key, fingerprint, cache_key = self._keys(consumer, key, request, group)
         cursor.execute("SELECT job_id, request_fingerprint, state, purge_ms FROM tts_jobs "
                        "WHERE consumer=%s AND request_key=%s", (consumer, request_key))
         existing = cursor.fetchone()
@@ -358,13 +439,16 @@ class MysqlStore:
 
             # キャッシュ済み・取消・失効で一部だけを合成する場合、別の文脈で作った音声を
             # 元の全組のキャッシュに登録しない。冪等な再照会には既存のジョブ ID を使う。
+            if not selected:
+                return ()
             partial = receipt is not None and len(selected) != first["requested_count"]
             for job in selected:
                 if partial:
                     cursor.execute("UPDATE tts_jobs SET cache_key=%s WHERE job_id=%s",
                                    (self._digest("playback-fragment-v1", job.job_id), job.job_id))
-                cursor.execute("UPDATE tts_jobs SET state='running', started_ms=%s WHERE job_id=%s",
-                               (timestamp, job.job_id))
+            # 取得順の確定後、同一取引の同一時刻で実行状態へ移す。
+            cursor.execute("UPDATE tts_jobs SET state='running', started_ms=%s WHERE job_id IN %s",
+                           (timestamp, tuple(job.job_id for job in selected)))
             return tuple(selected)
 
     # 入力言語とモードの検査は変換中と次候補の両方に適用する。
@@ -439,7 +523,11 @@ class MysqlStore:
     def finish(self, job_id: str, audio: bytes | None, error: str | None, metrics: ProviderMetrics,
                adapter_ms: int | None, encode_ms: int | None) -> None:
         """現在の所有者だけが、原文消去と端末状態・音声を同じ取引で確定できる。"""
+        wait_start = time.monotonic()
         with self._transaction() as (cursor, _, timestamp):
+            # 変換後の保存待ちに、所有者ガードと DB 時刻の取得までを加える。書込み・確定は含めない。
+            if isinstance(metrics, PlaybackMetrics) and metrics.store_wait_ms is not None:
+                metrics.store_wait_ms += elapsed_ms(wait_start)
             cursor.execute("SELECT cache_key, deadline_ms, cancel_requested FROM tts_jobs "
                            "WHERE job_id=%s AND state='running'", (job_id,))
             row = cursor.fetchone()
@@ -475,21 +563,21 @@ class MysqlStore:
     def audio(self, consumer: str, job_id: str) -> bytes | None:
         """本人の未失効かつ完全なバイト列を一つの読み取りで得る。"""
         with self._transaction() as (cursor, _, timestamp):
-            row = self._visible(cursor, consumer, job_id, timestamp)
-            if row is None or row["state"] != "succeeded" or row["artifact_id"] is None:
+            # 所有者・状態・両方の保存期限を同じ読取りで判定し、断片の順序と合計サイズを検査する。
+            cursor.execute(
+                """SELECT a.byte_count, s.data FROM tts_jobs j
+                   JOIN tts_audio a ON j.artifact_id=a.artifact_id
+                   JOIN tts_audio_segments s ON a.artifact_id=s.artifact_id
+                   WHERE j.consumer=%s AND j.job_id=%s AND j.state='succeeded'
+                     AND (j.purge_ms IS NULL OR j.purge_ms>%s) AND a.expires_ms>%s
+                   ORDER BY s.part""",
+                (consumer, job_id, timestamp, timestamp),
+            )
+            parts = cursor.fetchall()
+            if not parts:
                 return None
-
-            # 本人の成功行を確認してから保管期限を照合し、断片を結合した総バイト数が一致した場合だけ返す。
-            cursor.execute("SELECT byte_count FROM tts_audio WHERE artifact_id=%s AND expires_ms>%s",
-                           (row["artifact_id"], timestamp))
-            artifact = cursor.fetchone()
-            if artifact is None:
-                return None
-
-            cursor.execute("SELECT data FROM tts_audio_segments WHERE artifact_id=%s ORDER BY part",
-                           (row["artifact_id"],))
-            audio = b"".join(part["data"] for part in cursor.fetchall())
-            return audio if len(audio) == artifact["byte_count"] else None
+            audio = b"".join(part["data"] for part in parts)
+            return audio if len(audio) == parts[0]["byte_count"] else None
 
     def purge_expired(self) -> tuple[int, int]:
         """期限切れ本文を消去し、音声8件・端末メタデータ512件まで物理削除する。"""
