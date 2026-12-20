@@ -197,7 +197,14 @@ class Worker:
         seconds = min((deadline - now_ms()) / 1000, PLAYBACK_REQUEST_SECONDS)
         available = seconds - PLAYBACK_ENCODE_SECONDS - PLAYBACK_DELIVERY_SECONDS
         budget = min(seconds, max(INTERACTIVE_SECONDS, available))
-        window = WorkWindow(started + budget, self._cancel_group)
+
+        # 受理後の受信・分割・変換に同じ期限を使う。残り 32 秒未満の依頼では、
+        # 従来どおり配信用 2 秒の確保より受付・実行時間を優先し、依頼期限は越えない。
+        window = WorkWindow(
+            started + max(budget, seconds - PLAYBACK_DELIVERY_SECONDS),
+            self._cancel_group,
+            submission_deadline=started + budget,
+        )
         metrics = ProviderMetrics(playback_group_id=jobs[0].job_id, playback_group_size=len(jobs))
         adapter_ms = None
 
@@ -219,12 +226,8 @@ class Worker:
             # 変換スロットを再利用する前に、直前の変換・保存が終了したことを確認する。
             self._join_encoder()
             window.remaining()
-            encode_deadline = started + min(seconds, max(
-                INTERACTIVE_SECONDS, seconds - PLAYBACK_DELIVERY_SECONDS,
-                time.monotonic() - started + PLAYBACK_ENCODE_SECONDS,
-            ))
             items = [
-                _Conversion(job, audio[job.job_id], WorkWindow(encode_deadline, self._active[job.job_id]),
+                _Conversion(job, audio[job.job_id], WorkWindow(window.deadline, self._active[job.job_id]),
                             observation(job), adapter_ms)
                 for job in jobs
             ]

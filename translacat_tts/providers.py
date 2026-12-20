@@ -169,7 +169,10 @@ class RunpodProvider:
     # 再生用接続の寿命より内側で、受付結果の検査と必要な取消までを完了する。
     def _synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
         # local job ID と短い供給元 TTL で、応答紛失時の無制限な実行を防ぐ。
-        budget_ms = int(window.remaining() * 1000)
+        submission = window
+        if window.submission_deadline is not None:
+            submission = WorkWindow(window.submission_deadline, window.cancelled)
+        budget_ms = int(submission.remaining() * 1000)
         # 待機と通信の余裕を GPU 実行枠へ加算しない。LL とバッチは従来の期限を使う。
         execution_ms = budget_ms
         if job.consumer == "novel" and job.priority in (0, 1):
@@ -182,7 +185,7 @@ class RunpodProvider:
             },
             "policy": {"executionTimeout": max(5000, execution_ms), "ttl": max(10_000, budget_ms)},
         }
-        response = self._request("/run", "POST", min(2.0, window.remaining()), payload)
+        response = self._request("/run", "POST", min(2.0, submission.remaining()), payload)
         # 受理された ID を検証してから照会・取消パスを作る。ID が得られない場合も同じ生成要求を送信し直さない。
         remote_id = response.get("id")
         if not isinstance(remote_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote_id):
@@ -192,6 +195,9 @@ class RunpodProvider:
         # 既知の終端に達する前に通信または時限で停止した場合は既知 ID を取り消す。
         terminal = False
         try:
+            # 受付自体の遅延は救済しない。検証済み ID の照会からのみ受信の残り時間を使う。
+            if submission is not window:
+                submission.remaining()
             while response.get("status") in ("IN_QUEUE", "IN_PROGRESS"):
                 self._record(response, metrics)
                 window.cancelled.wait(min(self._poll_seconds, window.remaining()))
