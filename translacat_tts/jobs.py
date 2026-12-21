@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 
-from .contract import JobRequest
+from .contract import JobRequest, now_ms
 from .worker import Worker
 
 
@@ -68,6 +68,21 @@ class SynthesisJobs:
                 and not state["cancel_requested"] and self._worker.provider_ready(job_id)):
             state["provider_ready"] = True
         return state
+
+    def playback_status(self, job_id: str, committing: bool) -> dict | None:
+        """小説の先頭だけを最長 1.5 秒待ち、通知後も本人の DB 状態を読み直す。"""
+        with self._worker.watch_delivery(job_id) as event:
+            state = self.status("novel", job_id)
+            if (not state or event is None or state["state"] not in ("running", "queued")
+                    or state["cancel_requested"] or (state.get("provider_ready") and not committing)):
+                return state
+
+            # 既存の締切を更新しない。通知のない旧ワーカーでも通常の再照会に復帰する。
+            remaining = (state["deadline_ms"] - now_ms()) / 1000
+            if remaining > 0:
+                event.wait(min(1.5, remaining))
+                return self.status("novel", job_id)
+            return state
 
     def audio(self, consumer: str, job_id: str) -> bytes | None:
         """本人の確定済み音声だけをストアから取得する。"""

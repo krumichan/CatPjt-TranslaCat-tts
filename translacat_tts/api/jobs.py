@@ -171,9 +171,25 @@ def create_router(tokens: dict[str, str], voices: set[str], jobs: SynthesisJobs)
             jobs.cancel(consumer, job_id)
 
         # 取消や消去の後に可視な状態を読み直し、処理前の状態を応答しない。
-        state = jobs.status(consumer, job_id)
+        mode = request.headers.get("x-novel-delivery")
+        direct = (consumer == "novel" and mode in ("head", "commit")
+                  and not (audio or cancel or erase) and request.method == "GET")
+        if direct:
+            state = jobs.playback_status(job_id, mode == "commit")
+        else:
+            state = jobs.status(consumer, job_id)
         if state is None:
             return json_response({"error": "not_found"}, 404)
+        # 成功した先頭の確定済み Opus だけを同じ応答で返す。既存の照会は JSON を維持する。
+        if direct and state["state"] == "succeeded" and not state["cancel_requested"] and state["format"] == "opus":
+            data = jobs.audio(consumer, job_id)
+            if data is not None:
+                headers = {
+                    **RESPONSE_HEADERS,
+                    "X-Novel-Job": job_id,
+                    "X-Novel-Cache": "hit" if state["cache_hit"] else "miss",
+                }
+                return Response(data, media_type=CONTENT_TYPES["opus"], headers=headers)
         if not audio:
             return json_response(state)
 
