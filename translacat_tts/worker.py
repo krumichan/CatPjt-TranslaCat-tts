@@ -3,7 +3,8 @@
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 
@@ -71,6 +72,7 @@ class Worker:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._active_lock = threading.Lock()
+        self._delivery_waiters: dict[str, threading.Event] = {}
         self._active: dict[str, threading.Event] = {}
         self._cancel_group = threading.Event()
         self.playback = playback if remote_queue and claim_during_encoding else None
@@ -82,6 +84,30 @@ class Worker:
     def notify(self) -> None:
         """新しい受付または停止に備えて待機中のワーカーを起こす。"""
         self._wake.set()
+
+    @contextmanager
+    def watch_delivery(self, job_id: str) -> Iterator[threading.Event | None]:
+        """初回状態読取前に一件だけ登録する。上限・重複時は従来の即時照会へ戻す。"""
+        event = None
+        with self._active_lock:
+            if job_id not in self._delivery_waiters and len(self._delivery_waiters) < 8:
+                event = threading.Event()
+                self._delivery_waiters[job_id] = event
+
+        # DB 操作と待機はロック外で行い、読取失敗時にも登録を解放する。
+        try:
+            yield event
+        finally:
+            if event is not None:
+                with self._active_lock:
+                    self._delivery_waiters.pop(job_id, None)
+
+    def signal_delivery(self, job_id: str) -> None:
+        """音声は保持せず、該当する要求に永続状態の再確認だけを通知する。"""
+        with self._active_lock:
+            event = self._delivery_waiters.get(job_id)
+            if event is not None:
+                event.set()
 
     def provider_ready(self, job_id: str) -> bool:
         """有効な PCM を変換中の一件に限り、供給元の処理済みを通知する。"""
@@ -99,12 +125,17 @@ class Worker:
                     self._cancel_group.set()
             if job_id in self._encoding:
                 self._encoding[job_id].cancelled.set()
+            event = self._delivery_waiters.get(job_id)
+            if event is not None:
+                event.set()
 
     def stop(self) -> None:
         """新しい派送を止め、合成と変換の双方に中断を通知する。待機は呼び出し元で行う。"""
         self._stop.set()
         with self._active_lock:
             self._cancel_group.set()
+            for event in self._delivery_waiters.values():
+                event.set()
             for signal in self._active.values():
                 signal.set()
             for window in self._encoding.values():
@@ -253,6 +284,7 @@ class Worker:
             for job in jobs:
                 self.store.finish(job.job_id, None, self._error(job, failure),
                                   observation(job), adapter_ms, None)
+                self.signal_delivery(job.job_id)
 
     # 取得済み一区間とその中断信号を受け、合成・形式変換を完了させる。
     # 音声または失敗と、その時点までの計測を保存する。ストア自体への書き込み失敗は上位に伝える。
@@ -385,6 +417,7 @@ class Worker:
         finally:
             with self._active_lock:
                 self._encoding.pop(item.job.job_id, None)
+            self.signal_delivery(item.job.job_id)
             self.notify()
 
     # 起動前に全件の取消対象を登録し、一組の変換と次の GPU 一回だけを重ねる。
@@ -412,6 +445,11 @@ class Worker:
             try:
                 thread.start()
                 self._encoding_thread = thread
+                # 変換中の先頭は保存を待つ間にも後続の受付を解放できる。
+                for item in items:
+                    event = self._delivery_waiters.get(item.job.job_id)
+                    if event is not None:
+                        event.set()
             except Exception:
                 self._encoding = {}
                 raise
