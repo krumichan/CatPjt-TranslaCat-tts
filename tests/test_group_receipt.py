@@ -99,12 +99,12 @@ class GroupReceiptTest(unittest.TestCase):
         ):
             worker._run_group(jobs)
 
-        # 既存の受付期限 90 - 0.327 - 5 - 2、GPU 実行上限、課金一件を維持する。
+        # 呼出元の期限から変換・配信枠を引いた受付期限、GPU 実行上限、課金一件を維持する。
         self.assertEqual(len(submissions), 1)
         payload, timeout = submissions[0]
         self.assertEqual(timeout, 2.0)
         self.assertEqual(payload["input"]["deadline_ms"], 327 + submission_ms)
-        receipt_ms = max(submission_ms, min(90_000, remaining_ms) - 2000)
+        receipt_ms = max(submission_ms, min(180_000, remaining_ms) - 2000)
         self.assertEqual(payload["policy"], {"executionTimeout": 30_000, "ttl": receipt_ms + 10_000})
         expected = [("POST", "/run"), ("GET", "/status/known"), ("GET", "/status/known")]
         if stop or pending:
@@ -159,8 +159,16 @@ class GroupReceiptTest(unittest.TestCase):
             (31_000, 30_000, 30.0, "segment_timeout"),
             (31_000, 30_000, 31.0, "deadline_exceeded"),
             (89_673, 82_673, 89.673, "deadline_exceeded"),
-            (100_000, 83_000, 88.0, "segment_timeout"),
+            (200_000, 173_000, 178.0, "segment_timeout"),
         ):
             with self.subTest(remaining=remaining, received=received):
                 rows = self._play(remaining_ms=remaining, submission_ms=ttl, received=received)
                 self.assertEqual([row[1:3] for row in rows], [(None, error)] * 3)
+
+    def test_restarted_worker_keeps_the_original_deadline(self):
+        """初期化で旧 83 秒枠を超えても再受付なしで各文を確定する。"""
+        # 180 秒の依頼が 327 ms 経過後に実行を開始する。変換・配信用に 7 秒を残す。
+        rows = self._play(remaining_ms=179_673, submission_ms=172_673, received=109.2)
+
+        self.assertEqual([row[1:3] for row in rows], [(b"opus", None)] * 3)
+        self.assertEqual([row[3].provider_cost_usd_micros for row in rows], [19, 0, 0])
