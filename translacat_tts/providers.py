@@ -3,12 +3,14 @@
 import base64
 import binascii
 import json
+import logging
 import re
 import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -20,8 +22,41 @@ RUNPOD_STATUS_TIMEOUT_SECONDS = 4.0
 PLAYBACK_EXECUTION_MS = 30_000
 
 
-class _RetryableStatusError(ProviderError):
-    """同じ実行 ID の照会を再試行できる一時エラー。"""
+class _RequestFailure(ProviderError):
+    """公開エラーコードは維持し、内部には固定の分類と一時障害の区別だけを持つ。"""
+
+    def __init__(self, cause: str, *, transient: bool = False):
+        super().__init__("runpod_unavailable")
+        self.cause = cause
+        self.transient = transient
+
+
+@dataclass
+class _RunpodTrace:
+    """合成ごとに直前の既知の状態を持つ。識別子・本文・例外の詳細は記録しない。"""
+
+    operation: str = "run"
+    phase: str = "submission"
+    attempt: int = 1
+
+    def failure(self, error: ProviderError, *, retryable: bool = False) -> None:
+        """分類済みの原因と同一照会内の試行番号を記録し、通常の中断は除外する。"""
+        if isinstance(error, _RequestFailure):
+            cause = error.cause
+        else:
+            # 未知の例外文字列をログに展開しない。応答が期限後に届いた場合も区別する。
+            code = str(error)
+            if code == "cancelled":
+                return
+            cause = code if code in (
+                "deadline_exceeded", "invalid_runpod_id", "invalid_runpod_response",
+                "invalid_runpod_audio", "runpod_job_failed",
+            ) else "provider_error"
+
+        logging.getLogger(__name__).warning(
+            "tts_runpod_failure operation=%s phase=%s cause=%s attempt=%d outcome=%s",
+            self.operation, self.phase, cause, self.attempt, "retryable" if retryable else "stop",
+        )
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -136,9 +171,11 @@ class RunpodProvider:
         request = Request(self._base + path, method=method, data=data, headers=self._headers)
         # Base64 の最大長に応答メタデータの分を加える。JSON に渡す前に一バイト余分に読み、上限超過を識別する。
         max_response = ((MAX_AUDIO_BYTES + 2) // 3) * 4 + 65_536
+        receiving = False
         try:
             deadline = time.monotonic() + timeout
             with self._http.open(request, timeout=timeout) as response:
+                receiving = True
                 body = self._http.read(response, max_response + 1, deadline)
             if len(body) <= max_response:
                 result = json.loads(body)
@@ -148,26 +185,39 @@ class RunpodProvider:
             # 一時的な HTTP 障害だけを照会の再試行対象にする。認可拒否はその場で返す。
             status = error.code
             error.close()
-            if method == "GET" and (status in (408, 429) or 500 <= status < 600):
-                raise _RetryableStatusError("runpod_unavailable") from None
-            raise ProviderError("runpod_unavailable") from None
-        except (OSError, HTTPException):
-            # 応答が途切れても生成依頼と取消は再送しない。
-            if method == "GET":
-                raise _RetryableStatusError("runpod_unavailable") from None
-            raise ProviderError("runpod_unavailable") from None
+            transient = status in (408, 429) or 500 <= status < 600
+            cause = f"http_{status}" if 100 <= status < 600 else "http_error"
+            raise _RequestFailure(cause, transient=transient) from None
+        except (OSError, HTTPException) as error:
+            # LL とバッチの urllib は接続タイムアウトを URLError に包む場合がある。
+            underlying = error.reason if isinstance(error, URLError) else error
+            if isinstance(underlying, TimeoutError):
+                cause = "receive_timeout" if receiving else "request_timeout"
+            else:
+                cause = "receive_transport" if receiving else "request_transport"
+            raise _RequestFailure(cause, transient=True) from None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # 切れた JSON は同じ ID の照会に限り回復できる。POST は呼出側でも再送しない。
+            raise _RequestFailure("malformed_json", transient=True) from None
         except (ValueError, RecursionError):
-            raise ProviderError("runpod_unavailable") from None
+            raise _RequestFailure("invalid_response") from None
         raise ProviderError("invalid_runpod_response")
 
     def synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
         """非同期実行を一度だけ依頼し、終端または停止まで状態を追跡する。"""
         playback = job.consumer == "novel" and job.priority in (0, 1)
-        with self._http.playback() if playback else nullcontext():
-            return self._synthesize(job, window, metrics)
+        trace = _RunpodTrace()
+        try:
+            with self._http.playback() if playback else nullcontext():
+                return self._synthesize(job, window, metrics, trace)
+        except ProviderError as error:
+            trace.failure(error)
+            raise
 
     # 再生用接続の寿命より内側で、受付結果の検査と必要な取消までを完了する。
-    def _synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
+    def _synthesize(
+        self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics, trace: _RunpodTrace,
+    ) -> bytes:
         # local job ID と短い供給元 TTL で、応答紛失時の無制限な実行を防ぐ。
         submission = window
         if window.submission_deadline is not None:
@@ -200,9 +250,14 @@ class RunpodProvider:
                 submission.remaining()
             while response.get("status") in ("IN_QUEUE", "IN_PROGRESS"):
                 self._record(response, metrics)
+                # 待機中の失効はまだ照会していないため試行番号をゼロに戻す。
+                trace.operation = "status"
+                trace.phase = "queue" if response.get("status") == "IN_QUEUE" else "execution"
+                trace.attempt = 0
                 window.cancelled.wait(min(self._poll_seconds, window.remaining()))
-                response = self._poll_status(route_id, window)
+                response = self._poll_status(route_id, window, trace)
             terminal = response.get("status") in ("COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED")
+            trace.phase = response["status"].lower() if terminal else "unknown_status"
             self._record(response, metrics)
             # 上流が完了していてもローカルの取消・時限を優先し、失効後の音声を保存へ渡さない。
             window.remaining()
@@ -225,18 +280,21 @@ class RunpodProvider:
             if not terminal:
                 try:
                     self._record(self._request(f"/cancel/{route_id}", "POST", 1.0, {}), metrics)
-                except ProviderError:
-                    pass
+                except ProviderError as error:
+                    _RunpodTrace("cancel", "cleanup").failure(error)
 
     # 受付済みの ID を照会する。再試行の待機も元の期限を共有し、取消を優先する。
-    def _poll_status(self, route_id: str, window: WorkWindow) -> dict:
+    def _poll_status(self, route_id: str, window: WorkWindow, trace: _RunpodTrace) -> dict:
         for attempt in range(1, RUNPOD_STATUS_ATTEMPTS + 1):
+            timeout = min(RUNPOD_STATUS_TIMEOUT_SECONDS, window.remaining())
+            trace.attempt = attempt
             try:
-                timeout = min(RUNPOD_STATUS_TIMEOUT_SECONDS, window.remaining())
                 return self._request(f"/status/{route_id}", "GET", timeout)
-            except _RetryableStatusError:
-                if attempt == RUNPOD_STATUS_ATTEMPTS:
+            except _RequestFailure as error:
+                if not error.transient or attempt == RUNPOD_STATUS_ATTEMPTS:
                     raise
+                # 待機中も期限が進むため、再送済みではなく再試行可能な失敗として記録する。
+                trace.failure(error, retryable=True)
                 window.cancelled.wait(min(self._poll_seconds, window.remaining()))
 
     # Worker の追加報告と Runpod の待ち時間を区別し、不明値を埋めない。
