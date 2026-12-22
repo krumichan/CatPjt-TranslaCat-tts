@@ -129,7 +129,7 @@ class RunpodPlaybackTest(unittest.TestCase):
 
     def test_encoding_preserves_delivery_time_and_cancellation(self):
         """変換中も配信余裕と取消を尊重し、完了した供給元へ再度依頼しない。"""
-        for deadline, elapsed, encoding in ((89.435, 82.4, 5.2), (60, 50, 8.1), (86400, 82, 6.1)):
+        for deadline, elapsed, encoding in ((89.435, 82.4, 5.2), (60, 50, 8.1), (86400, 172, 6.1)):
             with self.subTest(deadline=deadline):
                 result, _, calls = self._play(elapsed, deadline=deadline, encode_seconds=encoding)
 
@@ -143,9 +143,9 @@ class RunpodPlaybackTest(unittest.TestCase):
 
     def test_queue_wait_honours_deadline_and_cancellation(self):
         """短い依頼期限と一件の最大占有時間を守り、既知の ID を一度だけ取り消す。"""
-        for deadline, ttl_ms in ((60, 68_000), (86_400, 98_000)):
+        for deadline, ttl_ms in ((60, 68_000), (86_400, 188_000)):
             with self.subTest(deadline=deadline):
-                result, policy, calls = self._play(90, queue=89, deadline=deadline)
+                result, policy, calls = self._play(180, queue=179, deadline=deadline)
 
                 self.assertEqual(result, (None, "segment_timeout"))
                 self.assertEqual(policy, {"executionTimeout": 30_000, "ttl": ttl_ms})
@@ -169,3 +169,16 @@ class RunpodPlaybackTest(unittest.TestCase):
         self.assertEqual(result, (None, "cancelled"))
         self.assertEqual(calls.count(("POST", "/cancel/known")), 1)
 
+    def test_cold_queue_with_extended_caller_budget(self):
+        """再生の長い呼出期限なら再起動後の結果を同じ ID で回収する。"""
+        for priority in (0, 1):
+            with self.subTest(priority=priority):
+                # 102 秒待機、22 秒実行を仮定する。GPU 実行は 30 秒で打ち切る。
+                result, policy, calls = self._play(
+                    124, queue=102, deadline=180, priority=priority, enforce_provider_ttl=True,
+                )
+
+                self.assertEqual(result, (b"opus", None))
+                self.assertEqual(policy, {"executionTimeout": 30_000, "ttl": 188_000})
+                self.assertEqual(calls.count(("POST", "/run")), 1)
+                self.assertEqual(set(calls[1:]), {("GET", "/status/known")})

@@ -19,8 +19,8 @@ from .ports import AudioEncoder, JobStore, Provider, StoreUnavailable
 
 PLAYBACK_ENCODE_SECONDS = 5
 PLAYBACK_DELIVERY_SECONDS = 2
-# 長いクライアント期限でも一件の待機を Novel の準備期限内に制限する。
-PLAYBACK_REQUEST_SECONDS = 90
+# 原文再生の待機を最大 180 秒とする。呼出元の短い期限、GPU 実行・LL・一括処理の上限は延長しない。
+PLAYBACK_REQUEST_SECONDS = 180
 INTERACTIVE_SECONDS = 30
 
 
