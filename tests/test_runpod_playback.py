@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from translacat_tts.contract import ClaimedJob
+from translacat_tts.contract import ClaimedJob, ProviderError
 from translacat_tts.runtime import configured_service
 
 
@@ -16,7 +16,7 @@ class RunpodPlaybackTest(unittest.TestCase):
     # 受理は一度だけ行い、待機を含む応答時間と停止時点を指定する。
     def _play(
         self, elapsed, *, consumer="novel", priority=0, deadline=89.435, stop=False,
-        queue=0, encode_seconds=3.486, cancel_encoding=False,
+        queue=0, encode_seconds=3.486, cancel_encoding=False, enforce_provider_ttl=False,
     ):
         settings = SimpleNamespace(
             provider_kind="runpod", revision="test", wav_rate=24000, max_pending=8,
@@ -45,6 +45,8 @@ class RunpodPlaybackTest(unittest.TestCase):
                 clock[0] += min(1.0, queue - clock[0])
                 return {"status": "IN_QUEUE"}
             clock[0] = elapsed
+            if enforce_provider_ttl and round(clock[0] * 1000) >= policies[0]["ttl"]:
+                raise ProviderError("runpod_unavailable")
             if stop:
                 cancelled.set()
                 return {"status": "IN_PROGRESS"}
@@ -98,7 +100,7 @@ class RunpodPlaybackTest(unittest.TestCase):
 
                 self.assertEqual(result, (b"opus", None))
                 self.assertEqual(policy["executionTimeout"], 30_000)
-                self.assertEqual(policy["ttl"], 82_435)
+                self.assertEqual(policy["ttl"], 97_435)
                 self.assertEqual(calls[0], ("POST", "/run"))
                 self.assertGreater(len(calls), 2)
                 self.assertEqual(set(calls[1:]), {("GET", "/status/known")})
@@ -113,8 +115,17 @@ class RunpodPlaybackTest(unittest.TestCase):
                     )
 
                     self.assertEqual(result, (b"opus", None))
-                    self.assertEqual(policy, {"executionTimeout": 30_000, "ttl": 82_435})
+                    self.assertEqual(policy, {"executionTimeout": 30_000, "ttl": 97_435})
                     self.assertEqual(calls, [("POST", "/run"), ("GET", "/status/known")])
+
+    def test_receipt_after_gpu_deadline_uses_the_existing_id(self):
+        """旧 TTL の 82.435 秒を過ぎても受信と変換を残り時間で完了する。"""
+        result, policy, calls = self._play(83.218, queue=73, enforce_provider_ttl=True)
+
+        self.assertEqual(result, (b"opus", None))
+        self.assertEqual(policy, {"executionTimeout": 30_000, "ttl": 97_435})
+        self.assertEqual(calls.count(("POST", "/run")), 1)
+        self.assertEqual(set(calls[1:]), {("GET", "/status/known")})
 
     def test_encoding_preserves_delivery_time_and_cancellation(self):
         """変換中も配信余裕と取消を尊重し、完了した供給元へ再度依頼しない。"""
@@ -132,9 +143,9 @@ class RunpodPlaybackTest(unittest.TestCase):
 
     def test_queue_wait_honours_deadline_and_cancellation(self):
         """短い依頼期限と一件の最大占有時間を守り、既知の ID を一度だけ取り消す。"""
-        for deadline, ttl_ms in ((60, 53_000), (86_400, 83_000)):
+        for deadline, ttl_ms in ((60, 68_000), (86_400, 98_000)):
             with self.subTest(deadline=deadline):
-                result, policy, calls = self._play(85, queue=84, deadline=deadline)
+                result, policy, calls = self._play(90, queue=89, deadline=deadline)
 
                 self.assertEqual(result, (None, "segment_timeout"))
                 self.assertEqual(policy, {"executionTimeout": 30_000, "ttl": ttl_ms})
@@ -146,7 +157,7 @@ class RunpodPlaybackTest(unittest.TestCase):
 
     def test_limits_and_cancellation(self):
         """依頼期限、取消、LL とバッチの実行上限を維持する。"""
-        self.assertEqual(self._play(82.436)[0], (None, "segment_timeout"))
+        self.assertEqual(self._play(87.436)[0], (None, "segment_timeout"))
         self.assertEqual(self._play(30.553, deadline=30)[0], (None, "deadline_exceeded"))
         # 残り32秒なら実行枠は30秒。応答が枠外の時と、変換中に依頼が失効した時を区別する。
         self.assertEqual(self._play(30.553, deadline=32)[0], (None, "segment_timeout"))

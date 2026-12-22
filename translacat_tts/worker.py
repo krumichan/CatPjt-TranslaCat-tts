@@ -294,6 +294,7 @@ class Worker:
         seconds = (job.deadline_ms - now_ms()) / 1000
         request_deadline = started_at + seconds
         playback = job.consumer == "novel" and job.priority in (0, 1)
+        submission_deadline = None
         if job.priority == 2:
             seconds = min(seconds, self._batch_seconds)
         elif playback and self._remote_queue:
@@ -302,9 +303,12 @@ class Worker:
             available = min(seconds, PLAYBACK_REQUEST_SECONDS)
             queue_window = available - PLAYBACK_ENCODE_SECONDS - PLAYBACK_DELIVERY_SECONDS
             seconds = min(available, max(INTERACTIVE_SECONDS, queue_window))
+            submission_deadline = started_at + seconds
+            # 一括と同様、受理済みの同じ操作から音声を受け取る間だけ変換枠の残りを使う。
+            seconds = max(seconds, available - PLAYBACK_DELIVERY_SECONDS)
         else:
             seconds = min(seconds, INTERACTIVE_SECONDS)
-        window = WorkWindow(started_at + seconds, cancelled)
+        window = WorkWindow(started_at + seconds, cancelled, submission_deadline=submission_deadline)
         metrics = ProviderMetrics()
         adapter_ms = None
 
