@@ -7,7 +7,7 @@ import unittest
 import wave
 from unittest.mock import Mock, patch
 
-from translacat_tts.contract import ClaimedJob, validate_pcm
+from translacat_tts.contract import ClaimedJob, ProviderError, validate_pcm
 from translacat_tts.novel_split import split_sentences
 from translacat_tts.providers import RunpodProvider
 from translacat_tts.worker import Worker
@@ -29,7 +29,7 @@ class GroupReceiptTest(unittest.TestCase):
     # 受付から 327 ms 後に開始し、残り時間を再照会で更新しない。
     def _play(
         self, *, received=82.707, split_time=0, encode_time=0.2, stop=False, pending=False,
-        remaining_ms=89_673, ttl_ms=82_673,
+        remaining_ms=89_673, submission_ms=82_673,
     ):
         provider = RunpodProvider("http://127.0.0.1:1", "test", poll_seconds=0)
         worker = Worker(Mock(), provider, Mock(), 20, remote_queue=True)
@@ -59,6 +59,8 @@ class GroupReceiptTest(unittest.TestCase):
                 return {"status": "IN_PROGRESS"}
 
             clock[0] = received
+            if round(clock[0] * 1000) >= submissions[0][0]["policy"]["ttl"]:
+                raise ProviderError("runpod_unavailable")
             if stop:
                 for job in jobs:
                     worker.cancel_active(job.job_id)
@@ -101,8 +103,9 @@ class GroupReceiptTest(unittest.TestCase):
         self.assertEqual(len(submissions), 1)
         payload, timeout = submissions[0]
         self.assertEqual(timeout, 2.0)
-        self.assertEqual(payload["input"]["deadline_ms"], 327 + ttl_ms)
-        self.assertEqual(payload["policy"], {"executionTimeout": 30_000, "ttl": ttl_ms})
+        self.assertEqual(payload["input"]["deadline_ms"], 327 + submission_ms)
+        receipt_ms = max(submission_ms, min(90_000, remaining_ms) - 2000)
+        self.assertEqual(payload["policy"], {"executionTimeout": 30_000, "ttl": receipt_ms + 10_000})
         expected = [("POST", "/run"), ("GET", "/status/known"), ("GET", "/status/known")]
         if stop or pending:
             expected.append(("POST", "/cancel/known"))
@@ -145,7 +148,7 @@ class GroupReceiptTest(unittest.TestCase):
         for remaining in (30_000, 31_000):
             with self.subTest(remaining=remaining):
                 rows = self._play(
-                    remaining_ms=remaining, ttl_ms=30_000, received=29.875, encode_time=0.03125,
+                    remaining_ms=remaining, submission_ms=30_000, received=29.875, encode_time=0.03125,
                 )
                 self.assertEqual([row[1:3] for row in rows], [(b"opus", None)] * 3)
 
@@ -159,5 +162,5 @@ class GroupReceiptTest(unittest.TestCase):
             (100_000, 83_000, 88.0, "segment_timeout"),
         ):
             with self.subTest(remaining=remaining, received=received):
-                rows = self._play(remaining_ms=remaining, ttl_ms=ttl, received=received)
+                rows = self._play(remaining_ms=remaining, submission_ms=ttl, received=received)
                 self.assertEqual([row[1:3] for row in rows], [(None, error)] * 3)

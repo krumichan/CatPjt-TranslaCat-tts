@@ -20,6 +20,7 @@ from .contract import MAX_AUDIO_BYTES, ClaimedJob, ProviderError, ProviderMetric
 RUNPOD_STATUS_ATTEMPTS = 3
 RUNPOD_STATUS_TIMEOUT_SECONDS = 4.0
 PLAYBACK_EXECUTION_MS = 30_000
+PLAYBACK_CANCELLATION_GRACE_MS = 10_000
 
 
 class _RequestFailure(ProviderError):
@@ -218,22 +219,26 @@ class RunpodProvider:
     def _synthesize(
         self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics, trace: _RunpodTrace,
     ) -> bytes:
-        # local job ID と短い供給元 TTL で、応答紛失時の無制限な実行を防ぐ。
+        # モデルに渡す絶対期限と供給元ジョブの保持期限を区別する。
         submission = window
         if window.submission_deadline is not None:
             submission = WorkWindow(window.submission_deadline, window.cancelled)
         budget_ms = int(submission.remaining() * 1000)
         # 待機と通信の余裕を GPU 実行枠へ加算しない。LL とバッチは従来の期限を使う。
         execution_ms = budget_ms
+        ttl_ms = max(10_000, budget_ms)
         if job.consumer == "novel" and job.priority in (0, 1):
             execution_ms = min(budget_ms, PLAYBACK_EXECUTION_MS)
+            # 受信猶予中や時限直後の取消まで同じ ID を保持する。モデルの実行期限は延長しない。
+            receipt_ms = int(window.remaining() * 1000)
+            ttl_ms = max(ttl_ms, receipt_ms + PLAYBACK_CANCELLATION_GRACE_MS)
 
         payload = {
             "input": {
                 "job_id": job.job_id, "text": job.text, "language": job.language,
                 "voice": job.voice, "deadline_ms": now_ms() + budget_ms,
             },
-            "policy": {"executionTimeout": max(5000, execution_ms), "ttl": max(10_000, budget_ms)},
+            "policy": {"executionTimeout": max(5000, execution_ms), "ttl": ttl_ms},
         }
         response = self._request("/run", "POST", min(2.0, submission.remaining()), payload)
         # 受理された ID を検証してから照会・取消パスを作る。ID が得られない場合も同じ生成要求を送信し直さない。
@@ -292,6 +297,12 @@ class RunpodProvider:
                 return self._request(f"/status/{route_id}", "GET", timeout)
             except _RequestFailure as error:
                 if not error.transient or attempt == RUNPOD_STATUS_ATTEMPTS:
+                    # 照会中に呼出側の期限が切れた場合も、実際の HTTP エラーは診断用に残す。
+                    try:
+                        window.remaining()
+                    except ProviderError:
+                        trace.failure(error)
+                        raise
                     raise
                 # 待機中も期限が進むため、再送済みではなく再試行可能な失敗として記録する。
                 trace.failure(error, retryable=True)

@@ -87,6 +87,33 @@ class RunpodStatusTest(unittest.TestCase):
             [("POST", "/run")] + [("GET", "/status/known-id")] * 3 + [("POST", "/cancel/known-id")],
         )
 
+    def test_not_found_preserves_local_deadline_and_cleanup(self):
+        """受付済み ID の 404 を再送せず、応答内での時限切れも別に保存する。"""
+        for receive_at, expected in ((82.0, "runpod_unavailable"), (88.0, "deadline_exceeded")):
+            with self.subTest(receive_at=receive_at):
+                clock = [0.0]
+                window = WorkWindow(88.0, threading.Event(), submission_deadline=83.0)
+
+                # 同じ照会で 404 を返し、ちょうど時限に着いた応答だけをローカル失効にする。
+                def open_request(request, timeout):
+                    if request.get_method() == "GET":
+                        clock[0] = receive_at
+                        raise HTTPError("", 404, "", {}, None)
+                    if request.selector == "/run":
+                        return self._reply(id="known-id", status="IN_QUEUE")
+                    return self._reply(status="CANCELLED")
+
+                with (
+                    patch("time.monotonic", side_effect=lambda: clock[0]),
+                    patch.object(self.provider._http, "open", side_effect=open_request) as opener,
+                    self.assertRaisesRegex(ProviderError, f"^{expected}$"),
+                ):
+                    self.provider.synthesize(self.job, window, self.metrics)
+
+                self.assertEqual(self._calls(opener), [
+                    ("POST", "/run"), ("GET", "/status/known-id"), ("POST", "/cancel/known-id"),
+                ])
+
     def test_status_decode_failure_shares_existing_attempt_budget(self):
         """壊れた JSON と UTF-8 の後も、同じ ID の三回目の照会で音声を回収する。"""
         responses = [
