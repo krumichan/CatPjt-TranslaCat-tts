@@ -11,6 +11,7 @@ from starlette.requests import ClientDisconnect
 
 from ..contract import CONTENT_TYPES, MAX_PLAYBACK_ITEMS, MAX_PLAYBACK_TEXT, JobRequest, RequestError, now_ms
 from ..jobs import SynthesisJobs
+from ..registration import validate_tokens
 
 
 JOBS = "/internal/v1/tts/jobs"
@@ -99,8 +100,11 @@ def _playback_items(body: dict, accepted_ms: int, voices: set[str]) -> list[tupl
     return commands
 
 
-def create_router(tokens: dict[str, str], voices: set[str], jobs: SynthesisJobs) -> APIRouter:
+def create_router(tokens: dict[str, str], voices: set[str] | dict[str, set[str]], jobs: SynthesisJobs) -> APIRouter:
     """認証範囲と起動時に登録された音声で操作を制限し、既存 HTTP 契約を公開する。"""
+    # 直接注入時にも資格を照合し、起動後の外部の設定変更で権限を広げない。
+    validate_tokens(tokens)
+    allowed = {name: set(voices[name] if isinstance(voices, dict) else voices) for name in tokens}
     router = APIRouter()
     token_bytes = {consumer: token.encode("ascii") for consumer, token in tokens.items()}
 
@@ -126,14 +130,13 @@ def create_router(tokens: dict[str, str], voices: set[str], jobs: SynthesisJobs)
             keys = request.headers.getlist("Idempotency-Key")
             if len(keys) != 1 or not KEY_PATTERN.fullmatch(keys[0]):
                 raise RequestError("invalid_idempotency_key")
-            command = JobRequest.parse(await _read_body(request), consumer, accepted_ms, voices)
+            command = JobRequest.parse(await _read_body(request), consumer, accepted_ms, allowed[consumer])
             state, duplicate = await run_in_threadpool(jobs.submit, consumer, keys[0], command, accepted_ms)
         except RequestError as failure:
             error = str(failure)
             return json_response({"error": error}, ERROR_STATUS.get(error, 400))
         return json_response(state, 200 if duplicate else 202)
 
-    @router.post(JOBS + "/batch")
     async def submit_playback_batch(request: Request) -> JSONResponse:
         """小説の日本語再生を一括受付し、既存の照会・取消・音声取得用 ID を文ごとに返す。"""
         accepted_ms = now_ms()
@@ -147,12 +150,16 @@ def create_router(tokens: dict[str, str], voices: set[str], jobs: SynthesisJobs)
 
         # 入力全体の検査と一取引内の受付が済むまで部分的な実行を許可しない。
         try:
-            commands = _playback_items(await _read_body(request), accepted_ms, voices)
+            commands = _playback_items(await _read_body(request), accepted_ms, allowed[consumer])
             items, duplicate = await run_in_threadpool(jobs.submit_playback_batch, commands, accepted_ms)
         except RequestError as failure:
             error = str(failure)
             return json_response({"error": error}, ERROR_STATUS.get(error, 400))
         return json_response({"items": items}, 200 if duplicate else 202)
+
+    # 未登録の小説専用操作は公開しない。登録時は既存の認証と 403 判定を維持する。
+    if "novel" in token_bytes:
+        router.add_api_route(JOBS + "/batch", submit_playback_batch, methods=["POST"])
 
     # 検索と停止に同じ所有者条件を使い、別利用者のジョブを公開しない。
     # 認証済み利用者のジョブを返す。取消と消去を指定した場合は永続状態を更新し、音声は成功かつ取得可能な場合だけ返す。

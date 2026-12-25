@@ -23,10 +23,13 @@ class FirstDeliveryTest(unittest.TestCase):
         self.done = dict(job_id=self.key, format="opus", state="succeeded",
                          cache_hit=False, cancel_requested=False, deadline_ms=int(time.time()*1000)+5000)
         self.store.audio.return_value = b"verified"
-        router = create_router({"novel": "test", "chat": "other"}, set(), self.jobs)
+        # 実際に登録できる二主体で、他主体からの先頭音声取得を検査する。
+        router = create_router(
+            {"novel": "mock-novel-isolation-token", "ll": "mock-listening-isolation-token"}, set(), self.jobs,
+        )
         self.lookup = next(r.endpoint for r in router.routes if r.name == "lookup")
 
-    def request(self, token=b"test", mode=b"head"):
+    def request(self, token=b"mock-novel-isolation-token", mode=b"head"):
         """公開 GET のハンドラーに認証済み要求と同じ形式で渡す。"""
         headers = [(b"authorization", b"Bearer " + token)]
         if mode:
@@ -37,7 +40,7 @@ class FirstDeliveryTest(unittest.TestCase):
         """小説以外・従来の照会には音声を載せず、別所有者には状態も渡さない。"""
         self.store.status.return_value = self.done
         self.assertEqual(self.request(b"bad").status_code, 401)
-        self.assertEqual(self.request(b"other").media_type, "application/json")
+        self.assertEqual(self.request(b"mock-listening-isolation-token").media_type, "application/json")
         self.assertEqual(self.request(mode=None).media_type, "application/json")
         self.store.audio.assert_not_called()
 

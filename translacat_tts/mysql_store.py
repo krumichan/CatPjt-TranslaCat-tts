@@ -28,6 +28,47 @@ AUDIO_PART_BYTES = 256 * 1024
 DB_CLOCK = "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED) AS ms"
 
 
+class _ReadConnection:
+    """一用途一接続を遅延生成し、更新・心拍の接続とロックを共有しない。"""
+
+    def __init__(self, config: MysqlConfig):
+        self._config = config
+        self._lock = threading.Lock()
+        self._db = None
+        self._closed = False
+
+    @contextmanager
+    def cursor(self):
+        """一文ごとに最新の確定結果を読む。通信障害時は次の要求でのみ再接続する。"""
+        with self._lock:
+            if self._closed:
+                raise StoreUnavailable("tts_store_unavailable")
+            try:
+                # 同じトランザクションで過去の版を読み続けない。接続ごとに UTC を設定する。
+                if self._db is None:
+                    self._db = self._config.connect(autocommit=True)
+                    with self._db.cursor() as setup:
+                        setup.execute("SET SESSION time_zone = '+00:00'")
+                with self._db.cursor() as cursor:
+                    yield cursor
+            except pymysql.MySQLError:
+                # 読取専用接続の障害だけでは更新側のリースを放棄しない。
+                self._disconnect()
+                raise StoreUnavailable("tts_store_unavailable") from None
+
+    # 再利用前に壊れた接続への参照を捨てる。
+    def _disconnect(self) -> None:
+        db, self._db = self._db, None
+        if db is not None and db.open:
+            db.close()
+
+    def close(self) -> None:
+        """進行中の読み取りを待ってから新規利用を止める。"""
+        with self._lock:
+            self._closed = True
+            self._disconnect()
+
+
 class MysqlStore:
     """専用スキーマのリースで一つのワーカーをフェンスし、各 API 更新を直列化する。"""
 
@@ -40,6 +81,8 @@ class MysqlStore:
         self._key = key
         self._id = uuid.uuid4().hex
         self._lock = threading.Lock()
+        self._status_reader = _ReadConnection(config)
+        self._audio_reader = _ReadConnection(config)
         self._lost = threading.Event()
         self._stop = threading.Event()
         self._heartbeat = None
@@ -165,6 +208,8 @@ class MysqlStore:
         self._stop.set()
         if self._heartbeat is not None:
             self._heartbeat.join()
+        self._status_reader.close()
+        self._audio_reader.close()
         try:
             with self._transaction() as (cursor, _, _):
                 cursor.execute("UPDATE tts_queue_guard SET owner_id=NULL, lease_ms=0 WHERE id=1")
@@ -553,31 +598,71 @@ class MysqlStore:
                  adapter_ms, encode_ms, json.dumps(asdict(metrics)), job_id),
             )
 
+    # 他主体と未作成は同じ未検出扱いにし、リース喪失は未検出に変換しない。
+    def _snapshot(self, cursor, consumer: str, job_id: str) -> dict | None:
+        if self._lost.is_set() or self._stop.is_set():
+            raise StoreUnavailable("tts_store_unavailable")
+        cursor.execute(
+            """SELECT g.owner_id, g.schema_version, g.lease_ms,
+                      CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED) AS ms,
+                      j.state, j.profile, j.deadline_ms, j.created_ms, j.started_ms, j.finished_ms,
+                      j.error, j.cancel_requested, j.cache_hit, j.adapter_ms, j.encode_ms,
+                      j.provider_metrics, j.artifact_id, j.purge_ms, a.expires_ms, a.byte_count
+               FROM tts_queue_guard g
+               LEFT JOIN tts_jobs j ON j.job_id=%s AND j.consumer=%s
+               LEFT JOIN tts_audio a ON a.artifact_id=j.artifact_id AND a.cache_key=j.cache_key
+               WHERE g.id=1""",
+            (job_id, consumer),
+        )
+        row = cursor.fetchone()
+        if (not row or row["schema_version"] != SCHEMA_VERSION or row["owner_id"] != self._id
+                or row["lease_ms"] <= row["ms"] or self._lost.is_set()):
+            self._lost.set()
+            raise StoreUnavailable("tts_store_unavailable")
+        if row["state"] is None or (row["purge_ms"] is not None and row["purge_ms"] <= row["ms"]):
+            return None
+        return row
+
     def status(self, consumer: str, job_id: str) -> dict | None:
-        """メタデータ保管中の、本人のジョブ状態を返す。"""
-        with self._transaction() as (cursor, _, timestamp):
-            self._expire_inputs(cursor, timestamp)
-            row = self._visible(cursor, consumer, job_id, timestamp)
-            return job_status_view(row, consumer, job_id) if row else None
+        """本人の状態を参照し、時限を過ぎた待機行だけは更新側で失効を確定する。"""
+        with self._status_reader.cursor() as cursor:
+            row = self._snapshot(cursor, consumer, job_id)
+
+        # 読取ロックを解放してから再判定する。先に取消・実行が確定した場合は上書きしない。
+        if row and row["state"] == "queued" and row["deadline_ms"] <= row["ms"]:
+            with self._transaction() as (cursor, _, timestamp):
+                self._expire_inputs(cursor, timestamp)
+                row = self._visible(cursor, consumer, job_id, timestamp)
+        return job_status_view(row, consumer, job_id) if row else None
+
+    # 取得前後に同じ認可・失効規則を使い、取消済みや欠損した成果物を公開しない。
+    @staticmethod
+    def _readable(row: dict | None) -> bool:
+        return bool(row and row["state"] == "succeeded" and not row["cancel_requested"]
+                    and row["artifact_id"] and row["expires_ms"] is not None
+                    and row["expires_ms"] > row["ms"] and 0 < row["byte_count"] <= MAX_AUDIO_BYTES)
 
     def audio(self, consumer: str, job_id: str) -> bytes | None:
-        """本人の未失効かつ完全なバイト列を一つの読み取りで得る。"""
-        with self._transaction() as (cursor, _, timestamp):
-            # 所有者・状態・両方の保存期限を同じ読取りで判定し、断片の順序と合計サイズを検査する。
-            cursor.execute(
-                """SELECT a.byte_count, s.data FROM tts_jobs j
-                   JOIN tts_audio a ON j.artifact_id=a.artifact_id
-                   JOIN tts_audio_segments s ON a.artifact_id=s.artifact_id
-                   WHERE j.consumer=%s AND j.job_id=%s AND j.state='succeeded'
-                     AND (j.purge_ms IS NULL OR j.purge_ms>%s) AND a.expires_ms>%s
-                   ORDER BY s.part""",
-                (consumer, job_id, timestamp, timestamp),
-            )
+        """本人の完全な音声だけを返す。読取中に削除・失効・所有者交代があれば破棄する。"""
+        with self._audio_reader.cursor() as cursor:
+            row = self._snapshot(cursor, consumer, job_id)
+            if not self._readable(row):
+                return None
+
+            # 断片の転送中も更新・取消・状態照会は別の接続で処理できる。
+            cursor.execute("SELECT part, data FROM tts_audio_segments WHERE artifact_id=%s ORDER BY part",
+                           (row["artifact_id"],))
             parts = cursor.fetchall()
-            if not parts:
+            if any(part["part"] != index for index, part in enumerate(parts)):
                 return None
             audio = b"".join(part["data"] for part in parts)
-            return audio if len(audio) == parts[0]["byte_count"] else None
+
+            # 共有キャッシュの差替えや別名からの削除を最終照会で検出し、旧バイト列を渡さない。
+            current = self._snapshot(cursor, consumer, job_id)
+            if (not self._readable(current) or current["artifact_id"] != row["artifact_id"]
+                    or len(audio) != current["byte_count"] or len(audio) != row["byte_count"]):
+                return None
+            return audio
 
     def purge_expired(self) -> tuple[int, int]:
         """期限切れ本文を消去し、音声8件・端末メタデータ512件まで物理削除する。"""

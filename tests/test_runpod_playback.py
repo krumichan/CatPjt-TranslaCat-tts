@@ -20,7 +20,8 @@ class RunpodPlaybackTest(unittest.TestCase):
     ):
         settings = SimpleNamespace(
             provider_kind="runpod", revision="test", wav_rate=24000, max_pending=8,
-            ffmpeg="ffmpeg", work_dir=".", batch_seconds=20, tokens={}, voices=set(),
+            ffmpeg="ffmpeg", work_dir=".", batch_seconds=20, tokens={consumer: "mock-isolation-test-token"},
+            voices={consumer: {"test"}},
         )
         environment = {
             "TTS_STORAGE": "sqlite", "TTS_DB_PATH": ":memory:",

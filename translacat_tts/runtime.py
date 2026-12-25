@@ -39,13 +39,13 @@ def configured_service():
         raise ValueError("invalid_tts_storage")
     # 接続とプロファイルを確定してから処理器を構成する。MySQL モードだけがリース更新と内容消去を有効にする。
     playback = None
-    if storage == "mysql" and config.provider_kind == "runpod":
+    if "novel" in config.tokens and storage == "mysql" and config.provider_kind == "runpod":
         playback = PlaybackGroups(store.submit_playback_batch, store.claim_playback)
     worker = Worker(
         store, provider, Encoder(config.ffmpeg, config.work_dir, config.wav_rate),
         config.batch_seconds, remote_queue=config.provider_kind == "runpod",
-        claim_during_encoding=store.claim_during_encoding if storage == "mysql" else None,
-        playback=playback,
+        claim_during_encoding=store.claim_during_encoding if playback else None,
+        playback=playback, allowed_voices=config.voices,
     )
     try:
         if storage == "mysql":

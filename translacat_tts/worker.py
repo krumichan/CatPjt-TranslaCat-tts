@@ -62,10 +62,14 @@ class Worker:
         *, remote_queue: bool = False,
         claim_during_encoding: Callable[[str], ClaimedJob | None] | None = None,
         playback: PlaybackGroups | None = None,
+        allowed_voices: dict[str, set[str]] | None = None,
     ):
         """外部キューがある場合のみ、小説再生に受付から応答までの待機枠を設ける。"""
         self.store = store
         self.provider = provider
+        self._allowed = None if allowed_voices is None else {
+            name: frozenset(items) for name, items in allowed_voices.items()
+        }
         self._encoder = encoder
         self._batch_seconds = batch_seconds
         self._remote_queue = remote_queue
@@ -80,6 +84,15 @@ class Worker:
         self._encoding: dict[str, WorkWindow] = {}
         self._encoding_thread: threading.Thread | None = None
         self.thread = threading.Thread(target=self._loop, name="tts-worker")
+
+    # 再起動前の待機分にも現在の登録範囲を適用する。一括分は同一主体・同一音声の検証後に通る。
+    def _synthesize(self, job: ClaimedJob, window: WorkWindow, metrics: ProviderMetrics) -> bytes:
+        if self._allowed is not None:
+            if job.consumer not in self._allowed:
+                raise ProviderError("consumer_disabled")
+            if job.voice not in self._allowed[job.consumer]:
+                raise ProviderError("voice_disabled")
+        return self.provider.synthesize(job, window, metrics)
 
     def notify(self) -> None:
         """新しい受付または停止に備えて待機中のワーカーを起こす。"""
@@ -224,7 +237,7 @@ class Worker:
 
         # 既存の Runpod 制限・期限・取消経路を共有し、結果の WAV を公開前に検査する。
         job = replace(jobs[0], text=joined, deadline_ms=min(item.deadline_ms for item in jobs))
-        raw = self.provider.synthesize(job, window, metrics)
+        raw = self._synthesize(job, window, metrics)
         window.remaining()
         # PCM の検証・分割時間は adapter_ms の内数。
         split_started = time.monotonic()
@@ -317,7 +330,7 @@ class Worker:
             window.remaining()
             started = time.monotonic()
             try:
-                raw = self.provider.synthesize(job, window, metrics)
+                raw = self._synthesize(job, window, metrics)
             finally:
                 adapter_ms = elapsed_ms(started)
 
