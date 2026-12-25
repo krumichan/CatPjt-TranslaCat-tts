@@ -257,6 +257,84 @@ class MysqlStorageTest(unittest.TestCase):
         self.assertIsNone(store.claim_during_encoding(active))
         self.assertEqual(store.status("novel", last)["state"], "queued")
 
+    def test_reads_and_claim_do_not_share_the_guard(self):
+        """更新ガード保持中にも状態と音声を取得でき、読取中にも一件だけ先占できる。"""
+        store = self._store()
+        self.addCleanup(store.close)
+        ready, _ = self._submit(store, "prepared", "準備済み。")
+        self.assertEqual(store.claim().job_id, ready)
+        store.finish(ready, b"complete", None, ProviderMetrics(), 1, 1)
+        queued, _ = self._submit(store, "next", "待機中。")
+        self._submit(store, "third", "三番目。")
+
+        # 更新ロックを解放する前に両方の参照が完了しなければ、以前の直列化に戻っている。
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with store._transaction():
+                started = time.monotonic()
+                state = pool.submit(store.status, "novel", queued)
+                audio = pool.submit(store.audio, "novel", ready)
+                self.assertEqual(state.result(timeout=5)["state"], "queued")
+                self.assertEqual(audio.result(timeout=5), b"complete")
+                print("tts_reads_during_guard_ms", round((time.monotonic() - started) * 1000))
+
+            # 参照専用接続を使用中でも書込みは進むが、二つ目の実行権は渡さない。
+            with store._audio_reader.cursor(), store._status_reader.cursor():
+                started = time.monotonic()
+                self.assertEqual(pool.submit(store.claim).result(timeout=5).job_id, queued)
+                print("tts_claim_during_reads_ms", round((time.monotonic() - started) * 1000))
+                self.assertIsNone(pool.submit(store.claim).result(timeout=5))
+
+    def test_revocation_between_audio_reads(self):
+        """断片取得と最終照会の間の別名削除を検出し、最初に読んだ音声を返さない。"""
+        store = self._store()
+        self.addCleanup(store.close)
+        job, _ = self._submit(store, "source", "共通音声")
+        self.assertEqual(store.claim().job_id, job)
+        store.finish(job, b"a" * (AUDIO_PART_BYTES + 1), None, ProviderMetrics(), 1, 1)
+        alias, _ = self._submit(store, "alias", "共通音声")
+        original = store._snapshot
+        entered = threading.Event()
+        resume = threading.Event()
+        reads = 0
+
+        # 実際の DB 照会は置換せず、二回目の直前だけ同期する。
+        def snapshot(*args):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                entered.set()
+                self.assertTrue(resume.wait(timeout=6))
+            return original(*args)
+
+        with patch.object(store, "_snapshot", side_effect=snapshot), ThreadPoolExecutor(max_workers=2) as pool:
+            audio = pool.submit(store.audio, "novel", alias)
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                self.assertTrue(pool.submit(store.erase_content, "novel", job).result(timeout=5))
+            finally:
+                resume.set()
+            self.assertIsNone(audio.result(timeout=5))
+        self.assertIsNone(store.audio("novel", job))
+
+    def test_read_fencing_without_writing(self):
+        """読み取りだけの旧所有者にもリース失効を適用し、更新権を復活させない。"""
+        store = self._store()
+        self.addCleanup(store.close)
+        job, _ = self._submit(store, "lease", "音声")
+        self.assertEqual(store.status("novel", job)["state"], "queued")
+        with self.config.connect() as db, db.cursor() as cursor:
+            cursor.execute("UPDATE tts_queue_guard SET lease_ms=0 WHERE id=1")
+            db.commit()
+
+        # 所有者を交代させ、検証後のフィクスチャに期限切れの ID を残さない。
+        with self.assertRaises(StoreUnavailable):
+            store.status("novel", job)
+        with self.assertRaises(StoreUnavailable):
+            store.audio("novel", job)
+        replacement = self._store()
+        self.addCleanup(replacement.close)
+        self.assertEqual(replacement.claim().job_id, job)
+
     def test_recovery_and_fencing(self):
         """期限切れ所有者を置換し、中断済みの合成は再実行しない。"""
         initial = self._store()
