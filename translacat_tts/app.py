@@ -11,7 +11,7 @@ from .ports import StoreUnavailable
 from .worker import Worker
 
 
-def create_app(tokens: dict[str, str], voices: set[str], worker: Worker,
+def create_app(tokens: dict[str, str], voices: set[str] | dict[str, set[str]], worker: Worker,
                erase_content: Callable[[str, str], bool] | None = None) -> FastAPI:
     """実行・保存を注入した内部 HTTP アプリを作成する。起動とワーカーの所有権は呼び出し元にある。"""
     app = FastAPI(title="TranslaCat TTS Internal", docs_url=None, redoc_url=None, openapi_url=None,

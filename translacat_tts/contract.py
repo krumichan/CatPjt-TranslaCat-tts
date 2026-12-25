@@ -14,8 +14,24 @@ MAX_AUDIO_BYTES = 8 * 1024 * 1024
 LL_DEADLINE_MS = 45_000
 MAX_NOVEL_DEADLINE_MS = 86_400_000
 LOW_BUFFER_MS = 10_000
-FORMATS = {"ll": "wav", "novel": "opus"}
 CONTENT_TYPES = {"wav": "audio/wav", "opus": "audio/ogg; codecs=opus"}
+
+
+@dataclass(frozen=True)
+class ConsumerPolicy:
+    """認証主体ごとに許す操作・出力と時限を固定する。"""
+
+    output: str
+    modes: tuple[str | None, ...]
+    max_age_ms: int
+
+
+# 未登録の主体に小説用の権限を与えない。既存の保存形式名は変更しない。
+CONSUMERS = {
+    "ll": ConsumerPolicy("wav", (None, "listening"), LL_DEADLINE_MS),
+    "novel": ConsumerPolicy("opus", ("batch", "playback"), MAX_NOVEL_DEADLINE_MS),
+}
+FORMATS = {name: policy.output for name, policy in CONSUMERS.items()}
 
 
 class RequestError(ValueError):
@@ -83,17 +99,20 @@ class JobRequest:
         # 利用者ごとの優先度を決め、LL の時限には GPU のコールドスタートを含める。
         mode = body.get("mode")
         buffer_ms = body.get("buffer_ms")
-        if consumer == "ll":
-            if mode not in (None, "listening") or "buffer_ms" in body:
-                raise RequestError("invalid_mode")
-            priority, max_age = 0, LL_DEADLINE_MS
-        elif mode == "batch" and "buffer_ms" not in body:
-            priority, max_age = 2, MAX_NOVEL_DEADLINE_MS
-        elif mode == "playback" and type(buffer_ms) is int and 0 <= buffer_ms <= 3_600_000:
-            priority, max_age = int(buffer_ms >= LOW_BUFFER_MS), MAX_NOVEL_DEADLINE_MS
-        else:
+        policy = CONSUMERS.get(consumer)
+        if policy is None or mode not in policy.modes:
             raise RequestError("invalid_mode")
+        if mode == "playback":
+            if type(buffer_ms) is not int or not 0 <= buffer_ms <= 3_600_000:
+                raise RequestError("invalid_mode")
+            priority = int(buffer_ms >= LOW_BUFFER_MS)
+        elif "buffer_ms" in body:
+            raise RequestError("invalid_mode")
+        else:
+            priority = 2 if mode == "batch" else 0
+
         # モードで決めた上限にクライアントの時限を収める。不正値には既定値を代入せず受付エラーを返す。
+        max_age = policy.max_age_ms
         deadline_ms = body.get("deadline_ms", accepted_ms + max_age)
         if type(deadline_ms) is not int or deadline_ms <= 0:
             raise RequestError("invalid_deadline")
