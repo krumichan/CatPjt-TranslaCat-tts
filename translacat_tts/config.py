@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .contract import CONSUMERS
 from .registration import registered_tokens, shared_voices, wav_sample_rate
 
 
@@ -38,7 +39,10 @@ def read_configuration() -> ServiceConfig:
     ffmpeg = os.getenv("TTS_FFMPEG", "ffmpeg")
     wav_rate = wav_sample_rate(os.environ)
     max_pending = int(os.getenv("TTS_MAX_PENDING", "2048"))
-    batch_seconds = int(os.getenv("TTS_BATCH_SECONDS", "20"))
+
+    # 一括合成を受け付ける主体がない場合、撤去済みの設定で対話型の起動を止めない。
+    accepts_batch = any("batch" in CONSUMERS[name].modes for name in tokens)
+    batch_seconds = int(os.getenv("TTS_BATCH_SECONDS", "20")) if accepts_batch else 20
     if not (1 <= max_pending <= 100_000 and 1 <= batch_seconds <= 30):
         raise ValueError("invalid_service_limits")
 

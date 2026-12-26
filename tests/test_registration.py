@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests import test_contract as contract
+from translacat_tts.config import read_configuration
 from translacat_tts.contract import (
     ClaimedJob, JobRequest, ProviderError, ProviderMetrics, RequestError, WorkWindow,
 )
@@ -83,6 +84,33 @@ class RegistrationTest(unittest.TestCase):
                     contract.await_condition(lambda: contract.request(port, "GET", path, "ll")[2]["state"] == "succeeded")
             shared.return_value.synthesize.assert_called_once()
 
+    def test_batch_limit_only_for_registered_mode(self):
+        """小説を外すと古い一括設定を無視し、再登録時には同じ値を検査する。"""
+        with tempfile.TemporaryDirectory() as root:
+            env = {
+                "TTS_PROFILE_REVISION": "fixture-v1", "TTS_WORK_DIR": root, "TTS_PROVIDER": "runpod",
+                "TTS_LL_TOKEN": contract.TOKENS["ll"], "TTS_NOVEL_TOKEN": contract.TOKENS["novel"],
+            }
+
+            # 空欄・数値以外・範囲外のいずれも、LL 単独なら参照しない。
+            for value in ("", "removed", "0", "31"):
+                stale = dict(env, TTS_BATCH_SECONDS=value)
+                with self.subTest(value=value), patch.dict(os.environ, dict(stale, TTS_CONSUMERS="ll"), clear=True):
+                    self.assertEqual(read_configuration().batch_seconds, 20)
+
+                # 旧構成と小説単独では一括処理が有効なので、設定不備を隠さない。
+                for active in (stale, dict(stale, TTS_CONSUMERS="novel")):
+                    with self.subTest(value=value, mode=active.get("TTS_CONSUMERS")), \
+                            patch.dict(os.environ, active, clear=True), self.assertRaises(ValueError):
+                        read_configuration()
+
+            # 上限・下限・従来の既定値は有効な一括処理にそのまま適用する。
+            for value in (1, 30):
+                with patch.dict(os.environ, dict(env, TTS_BATCH_SECONDS=str(value)), clear=True):
+                    self.assertEqual(read_configuration().batch_seconds, value)
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(read_configuration().batch_seconds, 20)
+
     def test_single_consumer_http(self):
         """登録した一主体だけで起動し、他主体の全操作と許可外モードを拒否する。"""
         for name, mode, output in (("ll", "listening", "wav"), ("novel", "batch", "opus")):
@@ -99,6 +127,8 @@ class RegistrationTest(unittest.TestCase):
         }
         if name != "ll":
             env.update(TTS_LL_VOICES="!", TTS_LL_TOKEN="invalid")
+        else:
+            env["TTS_BATCH_SECONDS"] = ""
         env.update(TTS_PROVIDER="runpod", TTS_PROFILE_REVISION="fixture-v1",
                    TTS_RUNPOD_URL="http://127.0.0.1:1", TTS_RUNPOD_TOKEN="isolated-runpod-token",
                    TTS_NOVEL_VOICES="!" if name == "ll" else contract.VOICE)
