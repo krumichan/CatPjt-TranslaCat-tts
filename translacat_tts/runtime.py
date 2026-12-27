@@ -27,12 +27,16 @@ def configured_service():
     # 出力のプロファイルを固定し、HTTP 終了後にワーカーを停止してから DB を閉じる。
     profile = f"{config.provider_kind}/{config.revision}/pcm{config.wav_rate}-s16le-mono/opus24k-cbr-mono-v1"
     storage = os.getenv("TTS_STORAGE", "sqlite")
+    # 専用の消去経路は明示設定時のみ開く。利用できない環境へ暗黙に切り替えない。
+    private = os.getenv("TTS_PRIVATE_JOBS", "0")
+    if private not in ("0", "1") or (private == "1" and storage != "mysql"):
+        raise ValueError("invalid_private_jobs")
     if storage == "mysql":
         from .mysql_config import MysqlConfig, Retention, fingerprint_key
         from .mysql_store import MysqlStore
 
         store = MysqlStore(MysqlConfig.from_environment(), profile, config.max_pending,
-                           Retention.from_environment(), fingerprint_key())
+                           Retention.from_environment(), fingerprint_key(), private_jobs=private == "1")
     elif storage == "sqlite":
         store = Store(Path(os.environ["TTS_DB_PATH"]).resolve(), profile, config.max_pending)
     else:
@@ -50,6 +54,10 @@ def configured_service():
     try:
         if storage == "mysql":
             app = create_app(config.tokens, config.voices, worker, store.erase_content)
+            if private == "1":
+                from .api.private_jobs import register_private
+
+                register_private(app, config.tokens, config.voices, store, worker)
             store.start_heartbeat(worker.stop)
         else:
             app = create_app(config.tokens, config.voices, worker)

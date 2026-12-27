@@ -73,12 +73,14 @@ class MysqlStore:
     """専用スキーマのリースで一つのワーカーをフェンスし、各 API 更新を直列化する。"""
 
     # 所有権の取得と回復まで成功した場合だけストアを返す。接続例外は StoreUnavailable に換える。
-    def __init__(self, config: MysqlConfig, profile: str, max_pending: int, retention: Retention, key: bytes):
+    def __init__(self, config: MysqlConfig, profile: str, max_pending: int, retention: Retention, key: bytes,
+                 *, private_jobs: bool = False):
         """マイグレーション済み DB を開き、中断中のジョブを新所有者として回復する。"""
         self.profile = profile
         self.max_pending = max_pending
         self.retention = retention
         self._key = key
+        self._private_jobs = private_jobs
         self._id = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._status_reader = _ReadConnection(config)
@@ -147,6 +149,12 @@ class MysqlStore:
     # 前所有者が有効なら拒否し、失効後は試行を再送せずに終端にする。
     def _recover(self) -> None:
         with self._transaction(takeover=True) as (cursor, guard, timestamp):
+            # 有効時は受付窓と時計の許容差を超える保存期間と、専用テーブルを起動前に確認する。
+            if self._private_jobs:
+                if self.retention.job_seconds < 330:
+                    raise ValueError("private_retention_too_short")
+                cursor.execute("SELECT job_id,operation_key,purge_ms FROM tts_private_deletions LIMIT 0")
+
             key_id = hashlib.sha256(self._key).digest()
             if guard["key_id"] is not None and not hmac.compare_digest(guard["key_id"], key_id):
                 raise ValueError("tts_fingerprint_key_mismatch")
@@ -244,6 +252,85 @@ class MysqlStore:
         with self._transaction() as (cursor, guard, timestamp):
             self._expire_inputs(cursor, timestamp)
             return self._insert(cursor, guard, timestamp, consumer, key, request, accepted_ms)
+
+    # 呼出側の乱数と認証主体から非公開ジョブの ID を復元する。通常の依頼キーとは別の用途にする。
+    def _private_id(self, consumer: str, handle: str) -> str:
+        return self._digest("private-job-v1", consumer, handle)[:16].hex()
+
+    def submit_private(
+        self, consumer: str, handle: str, command: JobRequest, accepted_ms: int,
+    ) -> tuple[str, bool]:
+        """同じ非公開キーを一回だけ受け付ける。消去開始後と新規受付期間外は再生成しない。"""
+        job_id = self._private_id(consumer, handle)
+        with self._transaction() as (cursor, guard, timestamp):
+            # 期限と停止印を同じロック下で検査する。古い転送が消去完了後に届いても実行できない。
+            issued = int(handle.split(".")[2])
+            if not issued - 30_000 <= timestamp < issued + 300_000:
+                raise RequestError("private_window_closed")
+            cursor.execute("SELECT 1 FROM tts_private_deletions WHERE job_id=%s", (job_id,))
+            if cursor.fetchone():
+                raise RequestError("private_closed")
+
+            # 独立したキャッシュと受付キーを使い、共通の待機上限・時限・冪等検査をそのまま適用する。
+            self._expire_inputs(cursor, timestamp)
+            return self._insert(cursor, guard, timestamp, consumer, handle, command, accepted_ms,
+                                private_id=job_id)
+
+    def find_private(self, consumer: str, handle: str) -> str | None:
+        """送信結果が不明なときに元の ID だけを復元する。新しい合成やキュー通知は行わない。"""
+        job_id = self._private_id(consumer, handle)
+        with self._transaction() as (cursor, _, timestamp):
+            cursor.execute(
+                "SELECT job_id FROM tts_jobs WHERE job_id=%s AND consumer=%s AND request_key=%s "
+                "AND (purge_ms IS NULL OR purge_ms>%s)",
+                (job_id, consumer, self._digest("private-request-v1", consumer, handle), timestamp),
+            )
+            return job_id if cursor.fetchone() else None
+
+    def private_deletion(
+        self, consumer: str, handle: str, operation: str, *, erase: bool,
+    ) -> tuple[str, bool] | None:
+        """同じ消去操作に限って再確認する。実行中または本文・親・断片が残る間は完了を返さない。"""
+        job_id = self._private_id(consumer, handle)
+        proof = self._digest("private-deletion-v1", consumer, handle, operation)
+        with self._transaction() as (cursor, _, timestamp):
+            # POST と同じガードで先行する消去も記録し、応答喪失時は同一操作に限って再試行する。
+            cursor.execute("SELECT operation_key FROM tts_private_deletions WHERE job_id=%s", (job_id,))
+            previous = cursor.fetchone()
+            if previous:
+                if not hmac.compare_digest(previous["operation_key"], proof):
+                    raise RequestError("private_operation_conflict")
+            elif not erase:
+                return None
+            else:
+                if int(handle.split(".")[2]) > timestamp + 30_000:
+                    raise RequestError("private_window_closed")
+                cursor.execute("INSERT INTO tts_private_deletions (job_id,operation_key,purge_ms) "
+                               "VALUES (%s,%s,%s)", (job_id, proof, self._job_expiry(timestamp)))
+
+            # 論理 TTL では判定しない。所有者・依頼キー・専有成果物の不整合では消去せずに閉じる。
+            cursor.execute("SELECT consumer,request_key,artifact_id FROM tts_jobs WHERE job_id=%s", (job_id,))
+            job = cursor.fetchone()
+            if job and (job["consumer"] != consumer or job["artifact_id"] not in (None, job_id)
+                        or job["request_key"] != self._digest("private-request-v1", consumer, handle)):
+                raise RequestError("private_identity_conflict")
+            cursor.execute("SELECT cache_key FROM tts_audio WHERE artifact_id=%s", (job_id,))
+            audio = cursor.fetchone()
+            if audio and audio["cache_key"] != self._digest("private-audio-v1", consumer, handle):
+                raise RequestError("private_identity_conflict")
+
+            # 依頼なしでも停止印を先に確定する。取消し後の遅い成功は finish が破棄する。
+            if erase:
+                self._cancel(cursor, job_id, timestamp)
+                self._delete_artifact(cursor, job_id)
+            cursor.execute(
+                """SELECT EXISTS(SELECT 1 FROM tts_jobs WHERE job_id=%s
+                                 AND (synthesis_text IS NOT NULL OR state IN ('queued','running')))
+                       OR EXISTS(SELECT 1 FROM tts_audio WHERE artifact_id=%s)
+                       OR EXISTS(SELECT 1 FROM tts_audio_segments WHERE artifact_id=%s) AS pending""",
+                (job_id, job_id, job_id),
+            )
+            return job_id, not cursor.fetchone()["pending"]
 
     def submit_playback_batch(
         self, commands: list[tuple[str, JobRequest]], accepted_ms: int,
@@ -365,12 +452,21 @@ class MysqlStore:
     # キューガードを保持し、文ごとの公開キー・保存期限・受付順を単独申請と共通にする。
     def _insert(
         self, cursor, guard, timestamp: int, consumer: str, key: str, request: JobRequest, accepted_ms: int,
-        group: tuple[str, int] | None = None,
+        group: tuple[str, int] | None = None, *, private_id: str | None = None,
     ) -> tuple[str, bool]:
         request_key, fingerprint, cache_key = self._keys(consumer, key, request, group)
+        # 個別のキーは通常の受付・共有キャッシュ・別の非公開ハンドルと一致させない。
+        if private_id is not None:
+            request_key = self._digest("private-request-v1", consumer, key)
+            cache_key = self._digest("private-audio-v1", consumer, key)
         cursor.execute("SELECT job_id, request_fingerprint, state, purge_ms, artifact_id FROM tts_jobs "
                        "WHERE consumer=%s AND request_key=%s", (consumer, request_key))
         existing = cursor.fetchone()
+        if private_id is not None and existing and (
+            existing["job_id"] != private_id
+            or (existing["purge_ms"] is not None and existing["purge_ms"] <= timestamp)
+        ):
+            raise RequestError("private_closed")
         if existing and existing["purge_ms"] is not None and existing["purge_ms"] <= timestamp:
             # 受付キー再利用でも、期限を過ぎた成果物を先に消してから古い所有情報を消す。
             if artifact_id := existing["artifact_id"]:
@@ -407,7 +503,7 @@ class MysqlStore:
                 raise RequestError("queue_full")
 
         # 受付順はガード内の連番で固定し、接続先の自動採番に依存しない。
-        job_id, sequence = uuid.uuid4().hex, guard["sequence_no"] + 1
+        job_id, sequence = private_id or uuid.uuid4().hex, guard["sequence_no"] + 1
         guard["sequence_no"] = sequence
         cursor.execute("UPDATE tts_queue_guard SET sequence_no=%s WHERE id=1", (sequence,))
         cursor.execute(
@@ -689,4 +785,16 @@ class MysqlStore:
                    ORDER BY purge_ms LIMIT 512""",
                 (timestamp,),
             )
-            return len(artifacts), cursor.rowcount
+            removed = cursor.rowcount
+
+            # 再送可能期間より長く停止印を保つ。未終端の実行があれば次の巡回で再確認する。
+            if self._private_jobs:
+                cursor.execute(
+                    """DELETE FROM tts_private_deletions
+                       WHERE purge_ms<=%s AND NOT EXISTS (
+                           SELECT 1 FROM tts_jobs WHERE tts_jobs.job_id=tts_private_deletions.job_id
+                       )
+                       ORDER BY purge_ms LIMIT 512""",
+                    (timestamp,),
+                )
+            return len(artifacts), removed
