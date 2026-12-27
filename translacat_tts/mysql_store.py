@@ -368,10 +368,16 @@ class MysqlStore:
         group: tuple[str, int] | None = None,
     ) -> tuple[str, bool]:
         request_key, fingerprint, cache_key = self._keys(consumer, key, request, group)
-        cursor.execute("SELECT job_id, request_fingerprint, state, purge_ms FROM tts_jobs "
+        cursor.execute("SELECT job_id, request_fingerprint, state, purge_ms, artifact_id FROM tts_jobs "
                        "WHERE consumer=%s AND request_key=%s", (consumer, request_key))
         existing = cursor.fetchone()
         if existing and existing["purge_ms"] is not None and existing["purge_ms"] <= timestamp:
+            # 受付キー再利用でも、期限を過ぎた成果物を先に消してから古い所有情報を消す。
+            if artifact_id := existing["artifact_id"]:
+                cursor.execute("SELECT 1 FROM tts_audio WHERE artifact_id=%s AND expires_ms<=%s",
+                               (artifact_id, timestamp))
+                if cursor.fetchone():
+                    self._delete_artifact(cursor, artifact_id)
             cursor.execute("DELETE FROM tts_jobs WHERE job_id=%s", (existing["job_id"],))
             existing = None
 
@@ -674,5 +680,13 @@ class MysqlStore:
             artifacts = cursor.fetchall()
             for artifact in artifacts:
                 self._delete_artifact(cursor, artifact["artifact_id"])
-            cursor.execute("DELETE FROM tts_jobs WHERE purge_ms<=%s ORDER BY purge_ms LIMIT 512", (timestamp,))
+            # 音声の回収が上限で次回へ残った場合は、その消去元を識別できるジョブ行も残す。
+            cursor.execute(
+                """DELETE FROM tts_jobs
+                   WHERE purge_ms<=%s AND NOT EXISTS (
+                       SELECT 1 FROM tts_audio WHERE tts_audio.artifact_id=tts_jobs.artifact_id
+                   )
+                   ORDER BY purge_ms LIMIT 512""",
+                (timestamp,),
+            )
             return len(artifacts), cursor.rowcount

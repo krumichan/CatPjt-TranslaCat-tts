@@ -365,6 +365,65 @@ class MysqlStorageTest(unittest.TestCase):
                 cursor.execute("CREATE TABLE unexpected_runtime_fixture (id INT PRIMARY KEY)")
             self.assertEqual(denied.exception.args[0], 1142)
 
+    def test_retention_keeps_job_records_until_audio_is_physically_removed(self):
+        """期限切れ結果が一回の回収上限を超えても所有者と別名を次回へ残す。"""
+        # 期限が異なる九件と最後の結果を共有する別名を合成入力から作る。
+        store = self._store()
+        self.addCleanup(store.close)
+        jobs = []
+        for index in range(9):
+            job, _ = self._submit(store, f"backlog-{index}", f"回収候補 {index}")
+            self.assertEqual(store.claim().job_id, job)
+            store.finish(job, b"fixture-audio", None, ProviderMetrics(), 1, 1)
+            jobs.append(job)
+        tail = jobs[-1]
+        alias, _ = self._submit(store, "backlog-alias", "回収候補 8")
+        with self.config.connect() as db, db.cursor() as cursor:
+            cursor.execute("UPDATE tts_audio SET expires_ms=1")
+            cursor.execute("UPDATE tts_audio SET expires_ms=2 WHERE artifact_id=%s", (tail,))
+            cursor.execute("UPDATE tts_jobs SET purge_ms=3")
+            db.commit()
+
+        # 一回目は音声八件と対応するジョブだけを消し、残りは期限切れでも物理行を維持する。
+        self.assertEqual(store.purge_expired(), (8, 8))
+        self.assertIsNone(store.status("novel", tail))
+        self.assertIsNone(store.audio("novel", alias))
+        with self.config.connect() as db, db.cursor() as cursor:
+            cursor.execute("SELECT job_id FROM tts_jobs ORDER BY job_id")
+            self.assertEqual({row["job_id"] for row in cursor.fetchall()}, {tail, alias})
+            cursor.execute("SELECT COUNT(*) AS n FROM tts_audio_segments WHERE artifact_id=%s", (tail,))
+            self.assertEqual(cursor.fetchone()["n"], 1)
+
+        # 次の周期で音声を最後まで消してから対応する全ジョブ行を消す。再試行は冪等になる。
+        self.assertEqual(store.purge_expired(), (1, 2))
+        self.assertEqual(store.purge_expired(), (0, 0))
+        with self.config.connect() as db, db.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS n FROM tts_audio_segments")
+            self.assertEqual(cursor.fetchone()["n"], 0)
+
+    def test_reused_expired_request_key_removes_previous_audio(self):
+        """回収周期を待たずに冪等キーを再利用しても失効した断片を残さない。"""
+        # 期限切れの旧ジョブと音声を実 DB に用意する。
+        store = self._store()
+        self.addCleanup(store.close)
+        old, _ = self._submit(store, "reusable-key", "以前の合成")
+        self.assertEqual(store.claim().job_id, old)
+        store.finish(old, b"fixture-audio", None, ProviderMetrics(), 1, 1)
+        with self.config.connect() as db, db.cursor() as cursor:
+            cursor.execute("UPDATE tts_audio SET expires_ms=2 WHERE artifact_id=%s", (old,))
+            cursor.execute("UPDATE tts_jobs SET purge_ms=3 WHERE job_id=%s", (old,))
+            db.commit()
+
+        # 新しい受付は旧 ID を引き継がず、旧音声の親と断片を残さない。
+        new, duplicate = self._submit(store, "reusable-key", "新しい合成")
+
+        self.assertFalse(duplicate)
+        self.assertNotEqual(new, old)
+        with self.config.connect() as db, db.cursor() as cursor:
+            for table in ("tts_audio", "tts_audio_segments"):
+                cursor.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE artifact_id=%s", (old,))
+                self.assertEqual(cursor.fetchone()["n"], 0)
+
     def test_declared_retention_chunks_and_key_reuse(self):
         """期限を実時計で進めて論理失効、分割削除、冪等 TTL 後の再受付を確認する。"""
         store = self._store(Retention(input_seconds=1, audio_seconds=1, job_seconds=3, sweep_seconds=1))
