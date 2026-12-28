@@ -102,6 +102,96 @@ class ReadIsolationTest(unittest.TestCase):
             self.store.audio("ll", "job")
         self.assertTrue(self.store._lost.is_set())
 
+    def test_reconnect_only_a_reused_disconnected_reader(self):
+        """接続消失だけを一度再照会し、権限・構文・容量・停止・所有権の喪失を隠さない。"""
+        for code, recover in ((2006, True), (2013, True), (4031, True), (1142, False),
+                              (1064, False), (1040, False), (1205, False)):
+            with self.subTest(code=code):
+                config = Mock()
+                first, second = MagicMock(), MagicMock()
+                config.connect.side_effect = [first, second]
+                self.store._status_reader = reader = _ReadConnection(config)
+                self.addCleanup(reader.close)
+                with reader.cursor():
+                    pass
+                first.cursor.return_value.__enter__.return_value.execute.side_effect = OperationalError(code, "fixture")
+                second.cursor.return_value.__enter__.return_value.fetchone.return_value = dict(self.row, state=None)
+
+                # 切断時も書込み接続で代用しない。新しい接続では必ず同じ利用者で照会する。
+                if recover:
+                    self.assertIsNone(self.store.status("novel", "job"))
+                    query = second.cursor.return_value.__enter__.return_value.execute
+                    self.assertEqual(query.call_args.args[1], ("job", "novel"))
+                else:
+                    with self.assertRaises(StoreUnavailable):
+                        self.store.status("novel", "job")
+                self.assertEqual(config.connect.call_count, 2 if recover else 1)
+                self.assertFalse(self.store._lost.is_set())
+
+    def test_no_replay_on_new_or_second_connection_failure(self):
+        """新規接続の切断と再接続の失敗はその場で終了する。"""
+        for reused in (False, True):
+            config = Mock()
+            first, second = MagicMock(), MagicMock()
+            config.connect.side_effect = [first, second]
+            self.store._status_reader = reader = _ReadConnection(config)
+            self.addCleanup(reader.close)
+            if reused:
+                with reader.cursor():
+                    pass
+            for db in (first, second):
+                db.cursor.return_value.__enter__.return_value.execute.side_effect = OperationalError(2013, "fixture")
+            with self.assertRaises(StoreUnavailable):
+                self.store.status("novel", "job")
+            self.assertEqual(config.connect.call_count, 2 if reused else 1)
+
+    def test_restart_audio_from_first_grant_after_disconnect(self):
+        """旧音声の最終確認で切断した後は削除・期限切れ・所有者交代を再検査する。"""
+        for change in ({"state": None}, {"expires_ms": 100}, {"purge_ms": 100},
+                       {"cancel_requested": 1}, {"owner_id": "next"}, {"lease_ms": 100}):
+            with self.subTest(change=change):
+                self.store._lost.clear()
+                config = Mock()
+                first, second = MagicMock(), MagicMock()
+                config.connect.side_effect = [first, second]
+                self.store._audio_reader = reader = _ReadConnection(config)
+                self.addCleanup(reader.close)
+                with reader.cursor():
+                    pass
+                old = first.cursor.return_value.__enter__.return_value
+                old.fetchone.side_effect = [self.row, OperationalError(2013, "fixture")]
+                old.fetchall.return_value = [{"part": 0, "data": b"firstlast"}]
+                new = second.cursor.return_value.__enter__.return_value
+                new.fetchone.return_value = dict(self.row, **change)
+
+                # 失効した断片は一切渡さず、リース喪失だけはサービス停止へ引き継ぐ。
+                if "owner_id" in change or "lease_ms" in change:
+                    with self.assertRaises(StoreUnavailable):
+                        self.store.audio("ll", "job")
+                    self.assertTrue(self.store._lost.is_set())
+                else:
+                    self.assertIsNone(self.store.audio("ll", "job"))
+                self.assertEqual(config.connect.call_count, 2)
+                self.assertEqual(new.execute.call_args.args[1], ("job", "ll"))
+                new.fetchall.assert_not_called()
+
+    def test_stop_or_loss_during_disconnect_prevents_reopening(self):
+        """切断中の終了通知とリース喪失を再接続で取り消さない。"""
+        for signal in (self.store._stop, self.store._lost):
+            config = Mock()
+            db = MagicMock()
+            config.connect.return_value = db
+            self.store._status_reader = reader = _ReadConnection(config)
+            self.addCleanup(reader.close)
+            with reader.cursor():
+                pass
+            db.close.side_effect = signal.set
+            db.cursor.return_value.__enter__.return_value.execute.side_effect = OperationalError(2006, "fixture")
+            with self.assertRaises(StoreUnavailable):
+                self.store.status("ll", "job")
+            signal.clear()
+            config.connect.assert_called_once_with(autocommit=True)
+
     def test_read_disconnect_releases_only_this_connection(self):
         """読取失敗の同一要求内で再試行せず、次の読取だけに新しい接続を使う。"""
         config = Mock()

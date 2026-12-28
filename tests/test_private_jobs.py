@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -79,6 +80,46 @@ class PrivateJobTest(unittest.TestCase):
         app, worker = self.enterContext(configured_service())
         self.port = self.enterContext(contract.serving_api(app))
         return worker.store
+
+    def test_first_playback_after_idle_readers(self):
+        """無操作で両方の読取接続が切れても受付と音声取得を一度ずつ成功させる。"""
+        store = self._start()
+        regular = contract.request(self.port, "POST", JOBS, "ll", self.body, self.key)[2]
+        private = self._call("POST", body=self.body)[1]
+        for job in (regular, private):
+            contract.await_condition(lambda: store.audio("ll", job["job_id"]), seconds=10)
+
+        # このテストの二つの接続だけを短い期限にする。更新・心拍と DB 設定には触れない。
+        for reader in (store._status_reader, store._audio_reader):
+            with reader.cursor() as cursor:
+                cursor.execute("SET SESSION wait_timeout=1")
+        previous = (store._status_reader._db, store._audio_reader._db)
+        time.sleep(2.1)
+        command = dict(self.body, mode="playback", buffer_ms=500)
+
+        # 同じキーと本文でも認証範囲は共有しない。再送なしで最初の応答から音声を取得する。
+        with patch.object(store, "submit", wraps=store.submit) as submit:
+            code, _, job = contract.request(self.port, "POST", JOBS, "novel", command, self.key)
+            self.assertEqual(code, 202)
+            submit.assert_called_once()
+        path = f"{JOBS}/{job['job_id']}"
+        contract.await_condition(
+            lambda: contract.request(self.port, "GET", path, "novel")[2]["state"] == "succeeded",
+            seconds=10,
+        )
+        status, media, data = contract.request(self.port, "GET", path + "/audio", "novel")
+        self.assertEqual((status, media, data[:4]), (200, "audio/ogg; codecs=opus", b"OggS"))
+        self.assertIsNot(previous[0], store._status_reader._db)
+        self.assertIsNot(previous[1], store._audio_reader._db)
+        self.assertFalse(store._lost.is_set())
+        self.assertEqual(contract.request(self.port, "GET", path + "/audio", "ll")[0], 404)
+
+        # 個別削除後も通常 LL と小説の音声は保持し、供給元の追加呼出しを許さない。
+        self.assertTrue(self._call("DELETE", operation=self.op)[1]["complete"])
+        self.assertIsNone(store.audio("ll", private["job_id"]))
+        self.assertTrue(store.audio("ll", regular["job_id"]))
+        self.assertEqual(store.audio("novel", job["job_id"]), data)
+        self.assertEqual(len(self.mock.calls), 3)
 
     def test_disabled_and_retention(self):
         """明示的な有効化と十分な停止印の保持期間が必要になる。"""

@@ -28,6 +28,10 @@ AUDIO_PART_BYTES = 256 * 1024
 DB_CLOCK = "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED) AS ms"
 
 
+class _ReadDisconnected(StoreUnavailable):
+    """再利用した読取接続だけが切断された。書込や新規接続の異常は含めない。"""
+
+
 class _ReadConnection:
     """一用途一接続を遅延生成し、更新・心拍の接続とロックを共有しない。"""
 
@@ -39,10 +43,11 @@ class _ReadConnection:
 
     @contextmanager
     def cursor(self):
-        """一文ごとに最新の確定結果を読む。通信障害時は次の要求でのみ再接続する。"""
+        """一文ごとに最新の確定結果を読む。接続を破棄してから読取側にだけ切断を伝える。"""
         with self._lock:
             if self._closed:
                 raise StoreUnavailable("tts_store_unavailable")
+            reused = self._db is not None
             try:
                 # 同じトランザクションで過去の版を読み続けない。接続ごとに UTC を設定する。
                 if self._db is None:
@@ -51,9 +56,12 @@ class _ReadConnection:
                         setup.execute("SET SESSION time_zone = '+00:00'")
                 with self._db.cursor() as cursor:
                     yield cursor
-            except pymysql.MySQLError:
-                # 読取専用接続の障害だけでは更新側のリースを放棄しない。
+            except pymysql.MySQLError as error:
+                # 接続消失とサーバーの無操作切断だけを区別する。権限・SQL・容量の異常は再試行しない。
                 self._disconnect()
+                if (reused and isinstance(error, pymysql.err.OperationalError)
+                        and error.args and error.args[0] in (2006, 2013, 4031)):
+                    raise _ReadDisconnected("tts_store_unavailable") from None
                 raise StoreUnavailable("tts_store_unavailable") from None
 
     # 再利用前に壊れた接続への参照を捨てる。
@@ -725,10 +733,23 @@ class MysqlStore:
             return None
         return row
 
+    # 再接続は読取ロック解放後の一回だけ。再取得時も DB 時刻・所有権・利用者を最初から照合する。
+    def _read_current(self, read, consumer: str, job_id: str):
+        try:
+            return read(consumer, job_id)
+        except _ReadDisconnected:
+            if self._stop.is_set() or self._lost.is_set():
+                raise
+        return read(consumer, job_id)
+
+    # 期限切れ行の更新を再試行の範囲に入れない。
+    def _status_snapshot(self, consumer: str, job_id: str) -> dict | None:
+        with self._status_reader.cursor() as cursor:
+            return self._snapshot(cursor, consumer, job_id)
+
     def status(self, consumer: str, job_id: str) -> dict | None:
         """本人の状態を参照し、時限を過ぎた待機行だけは更新側で失効を確定する。"""
-        with self._status_reader.cursor() as cursor:
-            row = self._snapshot(cursor, consumer, job_id)
+        row = self._read_current(self._status_snapshot, consumer, job_id)
 
         # 読取ロックを解放してから再判定する。先に取消・実行が確定した場合は上書きしない。
         if row and row["state"] == "queued" and row["deadline_ms"] <= row["ms"]:
@@ -746,6 +767,10 @@ class MysqlStore:
 
     def audio(self, consumer: str, job_id: str) -> bytes | None:
         """本人の完全な音声だけを返す。読取中に削除・失効・所有者交代があれば破棄する。"""
+        return self._read_current(self._audio_snapshot, consumer, job_id)
+
+    # 断片や最終確認の途中で切断された場合も、前の接続で取得したバイト列を流用しない。
+    def _audio_snapshot(self, consumer: str, job_id: str) -> bytes | None:
         with self._audio_reader.cursor() as cursor:
             row = self._snapshot(cursor, consumer, job_id)
             if not self._readable(row):
